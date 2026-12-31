@@ -1,0 +1,102 @@
+plugins {
+    id 'java-library'
+    id 'net.neoforged.moddev' version '2.0.78'
+}
+version = '0.2.0'
+group = 'local.distributedlod'
+base { archivesName = 'distributed-lod-prototype' }
+java.toolchain.languageVersion = JavaLanguageVersion.of(21)
+repositories { mavenCentral() }
+def dhJar = files('../mods/DistantHorizons-3.5.0-1.21.1-fabric-neoforge.jar')
+dependencies { compileOnly dhJar; runtimeOnly dhJar; testImplementation dhJar }
+neoForge {
+    version = '21.1.264'
+    addModdingDependenciesTo(sourceSets.test)
+    mods { distributedlod { sourceSet sourceSets.main } }
+    runs {
+        coordinator {
+            server()
+            gameDirectory = file('lab/coordinator')
+            programArgument '--nogui'
+            systemProperty 'dlod.lab', 'true'
+            systemProperty 'dlod.role', 'coordinator'
+            jvmArguments.addAll('-Xms512M', '-Xmx2G', '-XX:ActiveProcessorCount=4')
+        }
+        worker {
+            server()
+            gameDirectory = file('lab/worker')
+            programArgument '--nogui'
+            systemProperty 'dlod.lab', 'true'
+            systemProperty 'dlod.role', 'worker'
+            systemProperty 'dlod.mailbox', file('lab/mailbox').absolutePath
+            jvmArguments.addAll('-Xms512M', '-Xmx3G', '-XX:ActiveProcessorCount=3')
+        }
+        clientA {
+            client()
+            gameDirectory = file('lab/client-a')
+            systemProperty 'dlod.lab', 'true'
+            systemProperty 'dlod.role', 'client'
+            systemProperty 'dlod.worker', 'true'
+            systemProperty 'dlod.mailbox', file('lab/mailbox').absolutePath
+            programArguments.addAll('--username', 'LodWorker', '--width', '854', '--height', '480', '--quickPlayMultiplayer', '127.0.0.1:25575')
+            jvmArguments.addAll('-Xms512M', '-Xmx3G', '-XX:ActiveProcessorCount=4')
+        }
+        clientB {
+            client()
+            gameDirectory = file('lab/client-b')
+            systemProperty 'dlod.lab', 'true'
+            systemProperty 'dlod.role', 'client'
+            programArguments.addAll('--username', 'LodViewer', '--width', '854', '--height', '480', '--quickPlayMultiplayer', '127.0.0.1:25575')
+            jvmArguments.addAll('-Xms512M', '-Xmx3G', '-XX:ActiveProcessorCount=4')
+        }
+    }
+}
+tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8'; options.compilerArgs.add('-proc:none') }
+tasks.register('protocolTest', JavaExec) {
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'local.distributedlod.ProtocolTest'
+    jvmArgs '-ea'
+}
+tasks.register('dhMergeTest', JavaExec) {
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'local.distributedlod.DhMergeTest'
+    jvmArgs '-ea'
+}
+tasks.register('activationTest', JavaExec) {
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'local.distributedlod.LabModeTest'
+    jvmArgs '-ea'
+}
+tasks.register('labCacheTest', JavaExec) {
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'local.distributedlod.LabCacheTest'
+    jvmArgs '-ea'
+}
+tasks.register('dynamicCoreTest', JavaExec) {
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'local.distributedlod.DynamicCoreTest'
+    workingDir projectDir
+    jvmArgs '-ea'
+}
+tasks.register('dhImportTest', JavaExec) {
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'local.distributedlod.DhImportTest'
+    jvmArgs '-ea'
+}
+tasks.named('check') { dependsOn 'protocolTest', 'dhMergeTest', 'activationTest', 'labCacheTest', 'dynamicCoreTest', 'dhImportTest' }
+tasks.register('writeLaunchManifests') {
+    dependsOn 'prepareCoordinatorRun', 'prepareWorkerRun', 'prepareClientARun', 'prepareClientBRun'
+    doLast {
+        ['coordinator', 'worker', 'clientA', 'clientB'].each { role ->
+            def run = tasks.named('run' + role.capitalize()).get()
+            def data = [classpath: run.classpathProvider.asPath, modClasses: run.environmentProperty.get().get('MOD_CLASSES')]
+            file("build/moddev/${role}Launch.json").text = groovy.json.JsonOutput.prettyPrint(groovy.json.JsonOutput.toJson(data))
+        }
+    }
+}

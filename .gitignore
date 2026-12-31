@@ -1,0 +1,39 @@
+# Generated build state and local dependencies
+/.gradle/
+/.gradle-user-home/
+/.downloads/
+/build/
+/out/
+/bin/
+/mods/
+
+# Disposable game processes, worlds, caches, logs and screenshots
+/lab/
+/logs/
+/crash-reports/
+/run/
+/runs/
+/screenshots/
+/dlod-cache*/
+*.log
+*.log.gz
+*.jfr
+*.hprof
+
+# Local IDE, assistant and credential settings
+/.idea/
+/.vscode/
+/.claude/
+*.iml
+.env
+.env.*
+*.key
+*.pem
+
+# Python generated files
+__pycache__/
+*.py[cod]
+
+# OS files
+Thumbs.db
+.DS_Store

@@ -1,0 +1,26 @@
+modLoader="javafml"
+loaderVersion="[4,)"
+license="MIT"
+[[mods]]
+modId="distributedlod"
+version="0.2.0"
+displayName="Distributed LOD Prototype"
+description='''Local trusted-worker experiment. Not for public servers.'''
+[[dependencies.distributedlod]]
+modId="neoforge"
+type="required"
+versionRange="[21.1.264,)"
+ordering="NONE"
+side="BOTH"
+[[dependencies.distributedlod]]
+modId="minecraft"
+type="required"
+versionRange="[1.21.1]"
+ordering="NONE"
+side="BOTH"
+[[dependencies.distributedlod]]
+modId="distanthorizons"
+type="required"
+versionRange="[3.5.0]"
+ordering="AFTER"
+side="BOTH"
