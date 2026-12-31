@@ -34,7 +34,9 @@ def main():
     parser.add_argument('--server-runtime', type=Path, required=True)
     parser.add_argument('--client-runtime', type=Path, required=True)
     parser.add_argument('--run', type=Path, required=True)
+    parser.add_argument('--version', choices=('0.1.2', '0.2.0'), default='0.1.2')
     args = parser.parse_args()
+    dynamic = args.version == '0.2.0'
     server_runtime = args.server_runtime.resolve(strict=True)
     client_runtime = args.client_runtime.resolve(strict=True)
     run = args.run.resolve()
@@ -65,7 +67,7 @@ def main():
         raise RuntimeError('Refusing existing cache')
     directories = dict(servers)
     directories.update({role: LAB / ('interactive-' + role + '-' + suffix) for role in ('contributor', 'viewer')})
-    addon = ROOT / 'build/libs/distributed-lod-prototype-0.1.2.jar'
+    addon = ROOT / ('build/libs/distributed-lod-prototype-' + args.version + '.jar')
     dh = ROOT.parent / 'mods/DistantHorizons-3.5.0-1.21.1-fabric-neoforge.jar'
     sources = [(p, sha256(p)) for p in (addon, dh)]
     run.mkdir()
@@ -106,7 +108,8 @@ def main():
     env = dict(os.environ)
     for key in ('JAVA_TOOL_OPTIONS', 'JDK_JAVA_OPTIONS', '_JAVA_OPTIONS', 'MOD_CLASSES', 'CLASSPATH'):
         env.pop(key, None)
-    state = {'wrapper_pid': os.getpid(), 'run': str(run), 'version': '0.1.2', 'runtime': 'production',
+    state = {'wrapper_pid': os.getpid(), 'run': str(run), 'version': args.version,
+             'scheduler': 'dynamic' if dynamic else 'fixed', 'runtime': 'production',
              'server_runtime': str(server_runtime), 'client_runtime': str(client_runtime),
              'addon_sha256': sources[0][1], 'cache': str(servers['coordinator'] / cache_name),
              'directories': {k: str(v) for k, v in directories.items()}, 'processes': {}}
@@ -121,6 +124,11 @@ def main():
             vm.append('-Ddlod.worker=true')
         if role == 'coordinator':
             vm.append('-Ddlod.cacheName=' + cache_name)
+            if dynamic:
+                vm += ['-Ddlod.scheduler=dynamic', '-Ddlod.radiusChunks=12',
+                       '-Ddlod.maxCachedChunks=512', '-Ddlod.maxCacheBytes=16777216']
+        if dynamic and role == 'worker':
+            vm.append('-Ddlod.worker.maxChunks=512')
         if role in servers:
             original = server_runtime / 'libraries/net/neoforged/neoforge/21.1.264/win_args.txt'
             tokens = shlex.split(original.read_text(), comments=True)
@@ -210,14 +218,23 @@ def main():
         wait_for('contributor', 'DLOD_HANDSHAKE role=worker')
         launch('viewer')
         wait_for('viewer', 'DLOD_HANDSHAKE role=viewer')
-        wait_for('coordinator', 'DLOD_BATCH_COMPLETE accepted=16', timeout=300)
-        end = time.monotonic() + 120
+        if dynamic:
+            # Spectator enables flight for the manual test without changing mod behavior.
+            processes['coordinator'].stdin.write('gamemode spectator LodWorker\ntp LodWorker 0.5 140 40.5 -90 15\n'
+                                                 'gamemode spectator LodViewer\ntp LodViewer 0.5 140 24.5 -90 15\n')
+            processes['coordinator'].stdin.flush()
+        else:
+            wait_for('coordinator', 'DLOD_BATCH_COMPLETE accepted=16', timeout=300)
+        end = time.monotonic() + (600 if dynamic else 120)
+        minimum = 16
+        required_accepted = 24 if dynamic else 16
         while time.monotonic() < end:
             check_alive()
             commands()
             counts = {role: sum('DLOD_IMPORTED ' in line for line in lines[role]) for role in ('contributor', 'viewer')}
             acks = sum('DLOD_CLIENT_ACK ' in line for line in lines['coordinator'])
-            if min(counts.values()) >= 16 and acks >= 32:
+            accepted = sum('DLOD_ACCEPTED ' in line for line in lines['coordinator'])
+            if accepted >= required_accepted and min(counts.values()) >= minimum and acks >= 2 * minimum:
                 break
             time.sleep(.25)
         else:
@@ -226,9 +243,10 @@ def main():
             classes = (directory / ('interactive-classes-' + suffix + '.log')).read_text(errors='replace')
             if not any('local.distributedlod.DistributedLod source:' in line and addon.name in line for line in classes.splitlines()):
                 raise RuntimeError('Packaged class origin not confirmed for ' + role)
-        write_new(run / 'ready.json', json.dumps({'accepted': 16, 'client_imports': counts, 'acks': acks,
+        write_new(run / 'ready.json', json.dumps({'accepted': accepted, 'client_imports': counts, 'acks': acks,
             'packaged_jar_origin_all_four': True, 'state': state}, indent=2))
-        print('INTERACTIVE_READY accepted=16 imports=16+16 acks=32; processes remain running', flush=True)
+        print('INTERACTIVE_READY accepted=' + str(accepted) + ' imports=' + str(counts) +
+              ' acks=' + str(acks) + '; processes remain running', flush=True)
         while not (run / 'stop.request').exists():
             # Closing a GUI is allowed during manual play; the other processes remain available.
             commands()

@@ -3,15 +3,15 @@
 Local trusted-worker experiment for Minecraft 1.21.1 / NeoForge 21.1.264 / DH 3.5.0.
 
 **Fresh checkout:** see [DEVELOPMENT.md](DEVELOPMENT.md) for Java/Gradle requirements,
-where to place the separately obtained DH JAR, and which historical launchers must not
-be used for 0.2.0. Source and documentation only; worlds, dependencies and local build
+where to place the separately obtained DH JAR, and how to explicitly select the
+0.2.0 interactive launcher. Source and documentation only; worlds, dependencies and local build
 evidence are intentionally excluded from Git. Project code is MIT-licensed.
 
 The original game instance, mods and saves are not modified. All generated worlds live under `lab/`.
 
 ## Current source iteration: 0.2.0 — dynamic lab, inactive by default
 
-See [the 0.2.0 report](ITERATION_02_RU.md) for dynamic planning, cache/delivery limits and remaining gaps. The four-process 0.2.0 game run has **not** been performed. The existing interactive launcher still selects 0.1.2; its successful packaged four-process run is recorded in [the interactive report](INTERACTIVE_LAB_RU.md). Do not use the historical commands below as a fresh 0.2.0 integration fixture.
+See [the 0.2.0 report](ITERATION_02_RU.md) for dynamic planning, cache/delivery limits and remaining gaps. A packaged four-process 0.2.0 game run confirmed live exchange and four fresh imports after viewer movement; **large vertical terrain walls remain visible and unresolved**. Results and limitations are in [the dynamic interactive report](DYNAMIC_LAB_RU.md). Use `tools/run_interactive.py --version 0.2.0` to explicitly select the dynamic lab; the default is still historical 0.1.2, whose run is recorded in [the earlier interactive report](INTERACTIVE_LAB_RU.md). The historical commands below are not a fresh 0.2.0 integration fixture.
 
 ## Historical iteration: 0.1.1 — inactive by default
 

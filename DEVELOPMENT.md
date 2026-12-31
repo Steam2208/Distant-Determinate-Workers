@@ -45,10 +45,17 @@ Starting a dedicated Minecraft server also requires the operator's EULA acceptan
 this repository does not distribute accepted EULA files.
 
 Existing launch tools are experimental and contain version-specific assumptions.
-In particular, `tools/run_interactive.py` still launches **0.1.2** and expects a
-fixed batch of 16 chunks. It is not a launcher for 0.2.0. The 0.2.0 four-process
-in-game integration run has not been completed. Follow the iteration report rather
-than reusing old world/cache/mailbox directories.
+`tools/run_interactive.py` defaults to **0.1.2** for historical compatibility;
+pass `--version 0.2.0` explicitly to select the dynamic packaged JAR. Dynamic readiness
+requires at least 24 accepted results, 16 imports per client, 32 ACKs and packaged
+class origins in all four JVMs, rather than the old fixed batch-complete marker.
+The dynamic interactive preset uses radius 12, a 512-entry / 16 MiB preliminary
+cache and a 512-target-chunk worker session budget (not a total world disk quota).
+It places the two lab players in spectator mode for flight. The optional
+`tools/verify_dynamic_lab.py --run <run-directory>` then moves only the lab viewer
+and checks four fresh accepted/imported chunks around their new position.
+See [the dynamic interactive report](DYNAMIC_LAB_RU.md) for the actual run outcome.
+Never reuse occupied world/cache/mailbox directories.
 
 Keep all servers loopback-only. Use disposable, separate coordinator and worker worlds.
 Never put this experimental JAR into a working modpack or share real world saves.
