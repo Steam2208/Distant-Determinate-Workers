@@ -304,17 +304,44 @@ final class ClientLocalGenerator {
                         : dimension.equals("minecraft:the_end") ? "minecraft:end_stone"
                         : (topAbs - 5 < 0 ? "minecraft:deepslate" : "minecraft:stone");
 
-                var runs = new ArrayList<Protocol.Run>(4);
-                int airBottom = Math.max(surfaceY, relSea);
-                if (airBottom < height) runs.add(new Protocol.Run(airBottom, height, 0, maxSky, "minecraft:air", biomeId));
-                if (surfaceY < relSea) runs.add(new Protocol.Run(surfaceY, relSea, dimension.equals("minecraft:the_nether") ? 15 : 0,
-                        maxSky, defaultFluid, biomeId));
-                int topSky = surfaceY < relSea ? Math.max(0, maxSky - 4) : maxSky;
-                int topLayerBottom = Math.max(0, surfaceY - Math.min(4, surfaceY));
-                if (surfaceY > topLayerBottom) {
-                    runs.add(new Protocol.Run(topLayerBottom, surfaceY, 0, topSky, topBlock, biomeId));
+                var runs = new ArrayList<Protocol.Run>(6);
+                CanopySample canopy = null;
+                if (surfaceY >= relSea && topAbs >= seaLevel
+                        && !topBlock.equals("minecraft:stone")
+                        && !topBlock.equals("minecraft:sand")
+                        && !topBlock.equals("minecraft:terracotta")) {
+                    RoughTree spec = roughTreeFor(biomeId, topAbs, dimension);
+                    if (spec != null) {
+                        canopy = sampleCanopy(sampleX, sampleZ, detail, spec, seed);
+                    }
                 }
-                if (topLayerBottom > 0) runs.add(new Protocol.Run(0, topLayerBottom, 0, 0, deepBlock, biomeId));
+                if (canopy != null) {
+                    int leafTop = Math.min(height, surfaceY + canopy.leafTopOffset);
+                    int leafBottom = Math.min(leafTop, surfaceY + canopy.leafBottomOffset);
+                    if (leafTop < height) runs.add(new Protocol.Run(leafTop, height, 0, maxSky, "minecraft:air", biomeId));
+                    if (leafTop > leafBottom) runs.add(new Protocol.Run(leafBottom, leafTop, 0, maxSky, canopy.leafBlock, biomeId));
+                    if (leafBottom > surfaceY) {
+                        runs.add(new Protocol.Run(surfaceY, leafBottom, 0, Math.max(0, maxSky - 3),
+                                canopy.trunk ? canopy.logBlock : "minecraft:air", biomeId));
+                    }
+                    int topSky = Math.max(0, maxSky - 3);
+                    int topLayerBottom = Math.max(0, surfaceY - Math.min(4, surfaceY));
+                    if (surfaceY > topLayerBottom) {
+                        runs.add(new Protocol.Run(topLayerBottom, surfaceY, 0, topSky, topBlock, biomeId));
+                    }
+                    if (topLayerBottom > 0) runs.add(new Protocol.Run(0, topLayerBottom, 0, 0, deepBlock, biomeId));
+                } else {
+                    int airBottom = Math.max(surfaceY, relSea);
+                    if (airBottom < height) runs.add(new Protocol.Run(airBottom, height, 0, maxSky, "minecraft:air", biomeId));
+                    if (surfaceY < relSea) runs.add(new Protocol.Run(surfaceY, relSea, dimension.equals("minecraft:the_nether") ? 15 : 0,
+                            maxSky, defaultFluid, biomeId));
+                    int topSky = surfaceY < relSea ? Math.max(0, maxSky - 4) : maxSky;
+                    int topLayerBottom = Math.max(0, surfaceY - Math.min(4, surfaceY));
+                    if (surfaceY > topLayerBottom) {
+                        runs.add(new Protocol.Run(topLayerBottom, surfaceY, 0, topSky, topBlock, biomeId));
+                    }
+                    if (topLayerBottom > 0) runs.add(new Protocol.Run(0, topLayerBottom, 0, 0, deepBlock, biomeId));
+                }
                 columns.add(List.copyOf(runs));
             }
         }
@@ -453,11 +480,140 @@ final class ClientLocalGenerator {
         if (topAbsY < seaLevel - 2) return "minecraft:sand";
         if (biomeId.contains("badlands")) return "minecraft:terracotta";
         if (biomeId.contains("desert") || biomeId.contains("beach")) return "minecraft:sand";
-        if (biomeId.contains("snow") || biomeId.contains("frozen") || biomeId.contains("ice") || biomeId.contains("peaks") && topAbsY > 140)
+        if (biomeId.contains("snow") || biomeId.contains("frozen") || biomeId.contains("ice")
+                || biomeId.contains("grove") || (biomeId.contains("peaks") && topAbsY > 140))
             return "minecraft:snow_block";
+        if (biomeId.contains("old_growth") && biomeId.contains("taiga")) return "minecraft:podzol";
         if (biomeId.contains("mushroom")) return "minecraft:mycelium";
         if (topAbsY > 135) return "minecraft:stone";
         return "minecraft:grass_block";
+    }
+
+    private record RoughTree(String leafBlock, String logBlock, int spacing, int chancePermille, int minH, int maxH,
+            int clearGap, boolean darkForest) {}
+
+    private record CanopySample(String leafBlock, String logBlock, int leafBottomOffset, int leafTopOffset, boolean trunk) {}
+
+    private static RoughTree roughTreeFor(String biomeId, int topAbsY, String dimension) {
+        if (!dimension.equals("minecraft:overworld")) return null;
+        if (biomeId.contains("dark_forest")) {
+            return new RoughTree("minecraft:dark_oak_leaves", "minecraft:dark_oak_log", 5, 830, 5, 8, 2, true);
+        }
+        if (biomeId.contains("birch")) {
+            return new RoughTree("minecraft:birch_leaves", "minecraft:birch_log", 6, 700, 5, 9, 2, false);
+        }
+        if (biomeId.contains("old_growth") && biomeId.contains("taiga")) {
+            return new RoughTree("minecraft:spruce_leaves", "minecraft:spruce_log", 6, 760, 7, 13, 1, false);
+        }
+        if (biomeId.contains("taiga") || biomeId.contains("grove") || biomeId.contains("windswept_forest")) {
+            return new RoughTree("minecraft:spruce_leaves", "minecraft:spruce_log", 6, 620, 5, 10, 1, false);
+        }
+        if (biomeId.contains("sparse_jungle")) {
+            return new RoughTree("minecraft:jungle_leaves", "minecraft:jungle_log", 8, 360, 5, 9, 2, false);
+        }
+        if (biomeId.contains("jungle")) {
+            return new RoughTree("minecraft:jungle_leaves", "minecraft:jungle_log", 5, 860, 6, 14, 3, false);
+        }
+        if (biomeId.contains("cherry")) {
+            return new RoughTree("minecraft:cherry_leaves", "minecraft:cherry_log", 7, 560, 5, 7, 2, false);
+        }
+        if (biomeId.contains("mangrove")) {
+            return new RoughTree("minecraft:mangrove_leaves", "minecraft:mangrove_log", 6, 660, 5, 8, 2, false);
+        }
+        if (biomeId.contains("swamp")) {
+            return new RoughTree("minecraft:oak_leaves", "minecraft:oak_log", 7, 480, 4, 6, 2, false);
+        }
+        if (biomeId.contains("savanna")) {
+            return new RoughTree("minecraft:acacia_leaves", "minecraft:acacia_log", 10, 280, 5, 7, 3, false);
+        }
+        if (biomeId.contains("forest")) {
+            return new RoughTree("minecraft:oak_leaves", "minecraft:oak_log", 6, 700, 4, 7, 2, false);
+        }
+        if (biomeId.contains("wooded_badlands") && topAbsY > 82) {
+            return new RoughTree("minecraft:oak_leaves", "minecraft:oak_log", 8, 350, 4, 5, 1, false);
+        }
+        if (biomeId.contains("meadow") || biomeId.contains("plains")) {
+            return new RoughTree("minecraft:oak_leaves", "minecraft:oak_log", 16, 95, 4, 6, 2, false);
+        }
+        return null;
+    }
+
+    private static CanopySample sampleCanopy(int x, int z, byte detail, RoughTree tree, long seed) {
+        long macro = smoothClumpPermille(x, z, seed ^ 0x517CC1B727220A95L);
+        if (detail >= 8) {
+            long h = mixHash(x, z, seed ^ 0x9E3779B97F4A7C15L);
+            int localChance = (int) ((tree.chancePermille * (650L + macro * 550L / 1024L)) / 1000L);
+            if ((h & 1023L) >= localChance) return null;
+            int span = Math.max(1, tree.maxH - tree.minH + 1);
+            int topH = tree.minH + (int) (((h >>> 10) & 0xFFL) % span);
+            String leaf = pickLeaf(tree, h);
+            return new CanopySample(leaf, tree.logBlock, 0, Math.max(2, topH - 1), false);
+        }
+        int spacing = tree.spacing;
+        int baseCx = Math.floorDiv(x, spacing);
+        int baseCz = Math.floorDiv(z, spacing);
+        int bestTop = 0;
+        int bestGap = tree.clearGap;
+        boolean bestTrunk = false;
+        String bestLeaf = tree.leafBlock;
+        for (int ox = -1; ox <= 1; ox++) for (int oz = -1; oz <= 1; oz++) {
+            int cx = baseCx + ox, cz = baseCz + oz;
+            long h = mixHash(cx, cz, seed ^ 0xD1B54A32D192ED03L);
+            if ((h & 1023L) >= tree.chancePermille) continue;
+            if (macro < 180 && ((h >>> 24) & 3L) != 0L) continue;
+            int margin = spacing >= 6 ? 1 : 0;
+            int jitterSpan = Math.max(1, spacing - 2 * margin);
+            int tx = cx * spacing + margin + (int) (Math.floorMod(h >>> 10, jitterSpan));
+            int tz = cz * spacing + margin + (int) (Math.floorMod(h >>> 18, jitterSpan));
+            int r = 2 + (int) ((h >>> 26) & 1L);
+            if (spacing <= 5) r = 2;
+            int dx = x - tx, dz = z - tz;
+            int distSq = dx * dx + dz * dz;
+            if (distSq > r * r) continue;
+            int span = Math.max(1, tree.maxH - tree.minH + 1);
+            int crownTop = tree.minH + (int) (((h >>> 28) & 0xFFL) % span);
+            int edgeDrop = distSq == 0 ? 0 : (distSq >= r * r - 1 ? 1 : 0);
+            int top = Math.max(tree.clearGap + 1, crownTop - edgeDrop);
+            if (top > bestTop) {
+                bestTop = top;
+                bestGap = Math.min(tree.clearGap, top - 1);
+                bestTrunk = distSq == 0;
+                bestLeaf = pickLeaf(tree, h);
+            }
+        }
+        return bestTop > 0 ? new CanopySample(bestLeaf, tree.logBlock, bestGap, bestTop, bestTrunk) : null;
+    }
+
+    private static String pickLeaf(RoughTree tree, long h) {
+        if (tree.darkForest) {
+            int roll = (int) ((h >>> 36) & 63L);
+            if (roll == 0) return "minecraft:red_mushroom_block";
+            if (roll == 1) return "minecraft:brown_mushroom_block";
+        }
+        if (tree.leafBlock.equals("minecraft:oak_leaves") && ((h >>> 42) & 7L) == 0L) {
+            return "minecraft:birch_leaves";
+        }
+        return tree.leafBlock;
+    }
+
+    private static long smoothClumpPermille(int x, int z, long seed) {
+        int gx = Math.floorDiv(x, 32), gz = Math.floorDiv(z, 32);
+        double fx = (x - gx * 32) / 32.0;
+        double fz = (z - gz * 32) / 32.0;
+        double v00 = (mixHash(gx, gz, seed) & 1023L);
+        double v10 = (mixHash(gx + 1, gz, seed) & 1023L);
+        double v01 = (mixHash(gx, gz + 1, seed) & 1023L);
+        double v11 = (mixHash(gx + 1, gz + 1, seed) & 1023L);
+        double a = v00 + (v10 - v00) * fx;
+        double b = v01 + (v11 - v01) * fx;
+        return Math.round(a + (b - a) * fz);
+    }
+
+    private static long mixHash(int x, int z, long seed) {
+        long h = seed ^ ((long) x * 0x9E3779B97F4A7C15L) ^ ((long) z * 0xBF58476D1CE4E5B9L);
+        h = (h ^ (h >>> 30)) * 0xBF58476D1CE4E5B9L;
+        h = (h ^ (h >>> 27)) * 0x94D049BB133111EBL;
+        return h ^ (h >>> 31);
     }
 
     /** Minimal WorldGenLevel backed by an in-memory 6x6 ProtoChunk grid for client feature/tree placement. */

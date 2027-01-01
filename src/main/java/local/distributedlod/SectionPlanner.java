@@ -90,19 +90,24 @@ final class SectionPlanner {
             if (pending.size() >= maxPending) break;
             int shift = band.detail - 4;
             int sRad = Math.floorDiv(band.chunkRadius + (1 << shift) - 1, 1 << shift);
+            int targetBudget = Math.max(512, (maxPending - pending.size()) * 2);
             var candidates = new LinkedHashSet<SectionStore.Key>();
-            for (var f : foci) {
-                int fSx = Math.floorDiv(f.x(), 1 << shift), fSz = Math.floorDiv(f.z(), 1 << shift);
-                for (int dx = -sRad; dx <= sRad; dx++) for (int dz = -sRad; dz <= sRad; dz++) {
-                    var key = new SectionStore.Key(dimension, band.detail, fSx + dx, fSz + dz);
-                    if (!Protocol.validSection(key.detail(), key.sx(), key.sz())) continue;
-                    if (!inRange(f, key, band.chunkRadius)) continue;
-                    if (store.step(key) >= band.step) continue;
-                    if (band.detail == 6 && hasModifiedChunk(key, modifiedChunks)) continue;
-                    var t = new Task(key, band.step);
-                    if (reserved.contains(t) || deferred.getOrDefault(t, Long.MIN_VALUE) > now) continue;
-                    candidates.add(key);
+            for (int ring = 0; ring <= sRad; ring++) {
+                for (var f : foci) {
+                    int fSx = Math.floorDiv(f.x(), 1 << shift), fSz = Math.floorDiv(f.z(), 1 << shift);
+                    for (int dx = -ring; dx <= ring; dx++) for (int dz = -ring; dz <= ring; dz++) {
+                        if (Math.max(Math.abs(dx), Math.abs(dz)) != ring) continue;
+                        var key = new SectionStore.Key(dimension, band.detail, fSx + dx, fSz + dz);
+                        if (!Protocol.validSection(key.detail(), key.sx(), key.sz())) continue;
+                        if (!inRange(f, key, band.chunkRadius)) continue;
+                        if (store.step(key) >= band.step) continue;
+                        if (band.detail == 6 && hasModifiedChunk(key, modifiedChunks)) continue;
+                        var t = new Task(key, band.step);
+                        if (reserved.contains(t) || deferred.getOrDefault(t, Long.MIN_VALUE) > now) continue;
+                        candidates.add(key);
+                    }
                 }
+                if (candidates.size() >= targetBudget) break;
             }
             if (candidates.isEmpty()) continue;
             var sorted = new ArrayList<>(candidates);

@@ -191,6 +191,11 @@ public final class DynamicCoreTest {
         var zoomFirst=planner.next(t->true,1);
         check(zoomFirst!=null&&zoomFirst.key().detail()==(byte)9&&zoomFirst.key().sx()==12,"zoom target prioritized at front");
 
+        var wideFeatures=new SectionPlanner(512,512,4096,60000);
+        wideFeatures.refresh(List.of(new DynamicPlanner.Focus(0,0)),reopened,Set.of(),0);
+        check(wideFeatures.wanted(new SectionStore.Key((byte)6,40,40),Protocol.STEP_FEATURES),"unbounded detail 6 features wanted across horizon");
+        check(wideFeatures.pendingCount()<=4096,"ring scan respects pending queue budget");
+
         var secDelivery=new SectionDeliveryState(16,4);
         var coarse=new SectionStore.Key((byte)10,0,0);
         check(secDelivery.isUnseen(coarse),"unseen section reported");
