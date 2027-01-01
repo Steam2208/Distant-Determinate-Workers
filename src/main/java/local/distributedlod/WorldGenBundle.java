@@ -22,6 +22,7 @@ import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
 import net.minecraft.world.level.levelgen.carver.ConfiguredWorldCarver;
 import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
 import net.minecraft.world.level.levelgen.placement.PlacedFeature;
+import net.minecraft.world.level.levelgen.structure.templatesystem.StructureProcessorType;
 import net.minecraft.world.level.levelgen.synth.NormalNoise;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
@@ -32,11 +33,12 @@ import java.util.zip.GZIPOutputStream;
 /** Compact wire snapshot of server worldgen registries + ChunkGenerator so remote clients run deterministic LODs in-process. */
 final class WorldGenBundle {
     static final int MAGIC = 0x444C4731; // "DLG1"
-    static final int MAX_BUNDLE = 2_097_152;
+    static final int MAX_BUNDLE = 4_194_304;
     static final List<RegistryDataLoader.RegistryData<?>> SYNC_DEFS = List.of(
             new RegistryDataLoader.RegistryData<>(Registries.NOISE, NormalNoise.NoiseParameters.DIRECT_CODEC, false),
             new RegistryDataLoader.RegistryData<>(Registries.DENSITY_FUNCTION, DensityFunction.DIRECT_CODEC, false),
             new RegistryDataLoader.RegistryData<>(Registries.NOISE_SETTINGS, NoiseGeneratorSettings.DIRECT_CODEC, false),
+            new RegistryDataLoader.RegistryData<>(Registries.PROCESSOR_LIST, StructureProcessorType.DIRECT_CODEC, false),
             new RegistryDataLoader.RegistryData<>(Registries.CONFIGURED_CARVER, ConfiguredWorldCarver.DIRECT_CODEC, false),
             new RegistryDataLoader.RegistryData<>(Registries.CONFIGURED_FEATURE, ConfiguredFeature.DIRECT_CODEC, false),
             new RegistryDataLoader.RegistryData<>(Registries.PLACED_FEATURE, PlacedFeature.DIRECT_CODEC, false),
