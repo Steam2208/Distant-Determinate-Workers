@@ -47,7 +47,7 @@ final class LabRuntime {
         public static final Type<Wire> TYPE = new Type<>(ResourceLocation.fromNamespaceAndPath("distributedlod", "wire"));
         public static final StreamCodec<RegistryFriendlyByteBuf, Wire> CODEC = StreamCodec.of(
                 (b, p) -> { b.writeVarInt(p.kind); b.writeUUID(p.token); b.writeUtf(p.profile, 64); b.writeUtf(p.checksum, 256); b.writeByteArray(p.data); },
-                b -> new Wire(b.readVarInt(), b.readUUID(), b.readUtf(64), b.readUtf(256), b.readByteArray(Protocol.MAX_COMPRESSED)));
+                b -> new Wire(b.readVarInt(), b.readUUID(), b.readUtf(64), b.readUtf(256), b.readByteArray(WorldGenBundle.MAX_BUNDLE)));
         @Override public Type<? extends CustomPacketPayload> type() { return TYPE; }
     }
 

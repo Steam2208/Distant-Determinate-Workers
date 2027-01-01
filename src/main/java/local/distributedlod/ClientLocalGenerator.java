@@ -1,11 +1,13 @@
 package local.distributedlod;
 
+import com.mojang.serialization.Lifecycle;
 import com.seibel.distanthorizons.common.wrappers.block.BlockStateWrapper_neoforge;
 import com.seibel.distanthorizons.common.wrappers.world.ClientLevelWrapper_neoforge;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.Holder;
+import net.minecraft.core.MappedRegistry;
 import net.minecraft.core.QuartPos;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
@@ -13,6 +15,7 @@ import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.NbtOps;
 import net.minecraft.resources.RegistryDataLoader;
 import net.minecraft.resources.RegistryOps;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.packs.resources.ResourceProvider;
 import net.minecraft.tags.BlockTags;
@@ -193,19 +196,41 @@ final class ClientLocalGenerator {
             if (payload == null || !level.dimension().location().toString().equals(payload.dimension())) return null;
             RegistryAccess.Frozen combined = RegistryDataLoader.load(
                     payload.registries(), ResourceProvider.EMPTY, level.registryAccess(), WorldGenBundle.SYNC_DEFS);
-            var ops = RegistryOps.create(NbtOps.INSTANCE, combined);
+            RegistryAccess fullAccess = mergeRegistryAccess(level.registryAccess(), combined);
+            var ops = RegistryOps.create(NbtOps.INSTANCE, fullAccess);
             ChunkGenerator chunkGen = ChunkGenerator.CODEC.parse(ops, payload.generatorTag()).getOrThrow();
-            var noiseLookup = combined.lookupOrThrow(Registries.NOISE);
+            var noiseLookup = fullAccess.lookupOrThrow(Registries.NOISE);
             NoiseGeneratorSettings noiseSettings = chunkGen instanceof NoiseBasedChunkGenerator nbcg
                     ? nbcg.generatorSettings().value() : NoiseGeneratorSettings.dummy();
             RandomState random = RandomState.create(noiseSettings, noiseLookup, payload.seed());
             LabRuntime.LOG.info("DLOD_LOCAL_GENERATOR_READY dim={} generator={} seaLevel={}",
                     payload.dimension(), chunkGen.getClass().getSimpleName(), payload.seaLevel());
-            return new ClientLocalGenerator(level, combined, payload, chunkGen, random);
+            return new ClientLocalGenerator(level, fullAccess, payload, chunkGen, random);
         } catch (Throwable error) {
             LabRuntime.LOG.warn("DLOD_LOCAL_GENERATOR_UNAVAILABLE fallback=viewer", error);
             return null;
         }
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static RegistryAccess mergeRegistryAccess(RegistryAccess base, RegistryAccess extra) {
+        var byKey = new LinkedHashMap<ResourceKey<? extends Registry<?>>, Registry<?>>();
+        base.registries().forEach(e -> byKey.put(e.key(), e.value()));
+        extra.registries().forEach(e -> byKey.put(e.key(), e.value()));
+        if (!byKey.containsKey(Registries.STRUCTURE)) {
+            byKey.put(Registries.STRUCTURE, new MappedRegistry<>(Registries.STRUCTURE, Lifecycle.stable()).freeze());
+        }
+        return new RegistryAccess.Frozen() {
+            @Override
+            public <E> Optional<Registry<E>> registry(ResourceKey<? extends Registry<? extends E>> key) {
+                return Optional.ofNullable((Registry<E>) byKey.get(key));
+            }
+
+            @Override
+            public java.util.stream.Stream<RegistryEntry<?>> registries() {
+                return byKey.entrySet().stream().map(e -> new RegistryEntry<>((ResourceKey) e.getKey(), (Registry) e.getValue()));
+            }
+        };
     }
 
     String dimension() { return dimension; }

@@ -14,10 +14,14 @@ import net.minecraft.resources.RegistryOps;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.MultiNoiseBiomeSourceParameterList;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.levelgen.DensityFunction;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
+import net.minecraft.world.level.levelgen.carver.ConfiguredWorldCarver;
+import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
+import net.minecraft.world.level.levelgen.placement.PlacedFeature;
 import net.minecraft.world.level.levelgen.synth.NormalNoise;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
@@ -28,10 +32,15 @@ import java.util.zip.GZIPOutputStream;
 /** Compact wire snapshot of server worldgen registries + ChunkGenerator so remote clients run deterministic LODs in-process. */
 final class WorldGenBundle {
     static final int MAGIC = 0x444C4731; // "DLG1"
+    static final int MAX_BUNDLE = 2_097_152;
     static final List<RegistryDataLoader.RegistryData<?>> SYNC_DEFS = List.of(
             new RegistryDataLoader.RegistryData<>(Registries.NOISE, NormalNoise.NoiseParameters.DIRECT_CODEC, false),
             new RegistryDataLoader.RegistryData<>(Registries.DENSITY_FUNCTION, DensityFunction.DIRECT_CODEC, false),
             new RegistryDataLoader.RegistryData<>(Registries.NOISE_SETTINGS, NoiseGeneratorSettings.DIRECT_CODEC, false),
+            new RegistryDataLoader.RegistryData<>(Registries.CONFIGURED_CARVER, ConfiguredWorldCarver.DIRECT_CODEC, false),
+            new RegistryDataLoader.RegistryData<>(Registries.CONFIGURED_FEATURE, ConfiguredFeature.DIRECT_CODEC, false),
+            new RegistryDataLoader.RegistryData<>(Registries.PLACED_FEATURE, PlacedFeature.DIRECT_CODEC, false),
+            new RegistryDataLoader.RegistryData<>(Registries.BIOME, Biome.DIRECT_CODEC, false),
             new RegistryDataLoader.RegistryData<>(Registries.MULTI_NOISE_BIOME_SOURCE_PARAMETER_LIST, MultiNoiseBiomeSourceParameterList.DIRECT_CODEC, false)
     );
 
@@ -68,7 +77,7 @@ final class WorldGenBundle {
             var compressed = new ByteArrayOutputStream();
             try (var gz = new GZIPOutputStream(compressed)) { raw.writeTo(gz); }
             byte[] bytes = compressed.toByteArray();
-            if (bytes.length > Protocol.MAX_COMPRESSED) {
+            if (bytes.length > MAX_BUNDLE) {
                 LabRuntime.LOG.warn("DLOD_WORLDGEN_BUNDLE_OVERSIZED dim={} bytes={} fallback=viewer",
                         level.dimension().location(), bytes.length);
                 return Protocol.manifestFor(level.getSeed(), level.dimension().location().toString(),
@@ -99,7 +108,7 @@ final class WorldGenBundle {
     }
 
     static Payload unpack(byte[] bytes) throws IOException {
-        if (bytes == null || bytes.length < 8 || bytes.length > Protocol.MAX_COMPRESSED) return null;
+        if (bytes == null || bytes.length < 8 || bytes.length > MAX_BUNDLE) return null;
         byte[] raw;
         try (var gz = new GZIPInputStream(new ByteArrayInputStream(bytes))) {
             raw = gz.readNBytes(Protocol.MAX_RAW + 1);
