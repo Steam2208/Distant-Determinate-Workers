@@ -338,8 +338,11 @@ final class ClientLocalGenerator {
             var pos = new ChunkPos(baseCx - 1 + gx, baseCz - 1 + gz);
             var proto = new ProtoChunk(pos, UpgradeData.EMPTY, heightAccessor, biomeRegistry, null);
             nbcg.createBiomes(randomState, Blender.empty(), noopStructures, proto).join();
+            proto.setPersistedStatus(ChunkStatus.BIOMES);
             nbcg.fillFromNoise(Blender.empty(), randomState, noopStructures, proto).join();
+            proto.setPersistedStatus(ChunkStatus.NOISE);
             nbcg.buildSurface(proto, worldGenCtx, randomState, noopStructures, biomeManager, biomeRegistry, Blender.empty());
+            proto.setPersistedStatus(ChunkStatus.SURFACE);
             Heightmap.primeHeightmaps(proto, heightTypes);
             grid[gx][gz] = proto;
         }
@@ -348,6 +351,7 @@ final class ClientLocalGenerator {
         for (int ox = 0; ox < 4; ox++) for (int oz = 0; oz < 4; oz++) {
             if (cancelled.getAsBoolean()) return null;
             nbcg.applyBiomeDecoration(wgLevel, grid[ox + 1][oz + 1], noopStructures);
+            grid[ox + 1][oz + 1].setPersistedStatus(ChunkStatus.FEATURES);
         }
         for (int ox = 0; ox < 4; ox++) for (int oz = 0; oz < 4; oz++) {
             if (cancelled.getAsBoolean()) return null;

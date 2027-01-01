@@ -287,6 +287,7 @@ final class ClientHooks {
                 });
             } catch (Throwable err) {
                 var mc = Minecraft.getInstance();
+                if (cancelledTokens.contains(token) || session != startSession || mc.level == null) return;
                 handedOff = true;
                 mc.execute(() -> {
                     cancelledTokens.remove(token);
