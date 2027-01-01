@@ -19,6 +19,7 @@ import net.minecraft.world.level.NoiseColumn;
 import net.minecraft.world.level.StructureManager;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeManager;
+import net.minecraft.world.level.biome.Climate;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkGenerator;
@@ -55,6 +56,7 @@ final class ClientLocalGenerator {
     private final ConcurrentHashMap<BlockState, String> blockSerialCache = new ConcurrentHashMap<>();
     private final com.seibel.distanthorizons.core.wrapperInterfaces.world.IClientLevelWrapper dhWrapper;
     private final ThreadLocal<DensityFunction> threadSurfaceDensity;
+    private final ThreadLocal<Climate.Sampler> threadSampler;
 
     private ClientLocalGenerator(ClientLevel level, WorldGenBundle.Payload payload, ChunkGenerator generator,
             RandomState randomState) {
@@ -85,6 +87,17 @@ final class ClientLocalGenerator {
         this.threadSurfaceDensity = (generator instanceof NoiseBasedChunkGenerator)
                 ? ThreadLocal.withInitial(() -> buildCachedDensity(randomState.router().finalDensity()))
                 : null;
+        this.threadSampler = ThreadLocal.withInitial(() -> {
+            Climate.Sampler s = randomState.sampler();
+            return new Climate.Sampler(
+                    buildCachedDensity(s.temperature()),
+                    buildCachedDensity(s.humidity()),
+                    buildCachedDensity(s.continentalness()),
+                    buildCachedDensity(s.erosion()),
+                    buildCachedDensity(s.depth()),
+                    buildCachedDensity(s.weirdness()),
+                    s.spawnTarget());
+        });
     }
 
     /** Wrap FlatCache / Cache2D / CacheOnce per worker thread so 2D splines evaluate only once per column. */
@@ -184,7 +197,14 @@ final class ClientLocalGenerator {
         }
         DensityFunction density = threadSurfaceDensity.get();
         int topStart = Math.min(minY + height - 1, dimension.equals("minecraft:the_nether") ? 120 : 256);
-        for (int y = topStart; y >= minY; y -= 4) {
+        int midThreshold = Math.min(topStart, 136);
+        for (int y = topStart; y > midThreshold; y -= 6) {
+            if (density.compute(new DensityFunction.SinglePointContext(x, y, z)) > 0.0) {
+                int hi = Math.min(topStart, y + 5);
+                return refineSolidTop(y, hi, testY -> density.compute(new DensityFunction.SinglePointContext(x, testY, z)) > 0.0);
+            }
+        }
+        for (int y = midThreshold; y >= minY; y -= 4) {
             if (density.compute(new DensityFunction.SinglePointContext(x, y, z)) > 0.0) {
                 int hi = Math.min(topStart, y + 3);
                 return refineSolidTop(y, hi, testY -> density.compute(new DensityFunction.SinglePointContext(x, testY, z)) > 0.0);
@@ -201,17 +221,24 @@ final class ClientLocalGenerator {
         int relSea = Math.max(0, Math.min(height, seaLevel - minY));
         int maxSky = hasSkyLight ? 15 : 0;
         String defaultFluid = dimension.equals("minecraft:the_nether") ? "minecraft:lava" : "minecraft:water";
+        Climate.Sampler sampler = threadSampler.get();
+        var biomeCache = new HashMap<Long, String>(512);
+        var biomeSource = generator.getBiomeSource();
         var columns = new ArrayList<List<Protocol.Run>>(4096);
         for (int x = 0; x < 64; x++) {
             if (cancelled.getAsBoolean()) return null;
             int sampleX = originX + x * stride + halfStride;
+            int qx = QuartPos.fromBlock(sampleX);
             for (int z = 0; z < 64; z++) {
                 int sampleZ = originZ + z * stride + halfStride;
                 int topAbs = sampleSurfaceHeight(sampleX, sampleZ);
                 int surfaceY = Math.max(1, Math.min(height, topAbs - minY));
-                Holder<Biome> biomeHolder = generator.getBiomeSource().getNoiseBiome(
-                        QuartPos.fromBlock(sampleX), QuartPos.fromBlock(topAbs), QuartPos.fromBlock(sampleZ), randomState.sampler());
-                String biomeId = biomeHolder.unwrapKey().map(k -> k.location().toString()).orElse("minecraft:plains");
+                int qy = QuartPos.fromBlock(topAbs);
+                int qz = QuartPos.fromBlock(sampleZ);
+                long qKey = (((long) qx & 0x3FFFFFFL) << 38) | (((long) qz & 0x3FFFFFFL) << 12) | (qy & 0xFFFL);
+                String biomeId = biomeCache.computeIfAbsent(qKey, ignored -> biomeSource
+                        .getNoiseBiome(qx, qy, qz, sampler)
+                        .unwrapKey().map(k -> k.location().toString()).orElse("minecraft:plains"));
                 String topBlock = surfaceBlockFor(biomeId, topAbs, seaLevel, dimension);
                 String deepBlock = dimension.equals("minecraft:the_nether") ? "minecraft:netherrack"
                         : dimension.equals("minecraft:the_end") ? "minecraft:end_stone"
@@ -221,10 +248,11 @@ final class ClientLocalGenerator {
                 int airBottom = Math.max(surfaceY, relSea);
                 if (airBottom < height) runs.add(new Protocol.Run(airBottom, height, 0, maxSky, "minecraft:air", biomeId));
                 if (surfaceY < relSea) runs.add(new Protocol.Run(surfaceY, relSea, dimension.equals("minecraft:the_nether") ? 15 : 0,
-                        Math.max(0, maxSky - 3), defaultFluid, biomeId));
+                        maxSky, defaultFluid, biomeId));
+                int topSky = surfaceY < relSea ? Math.max(0, maxSky - 4) : maxSky;
                 int topLayerBottom = Math.max(0, surfaceY - Math.min(4, surfaceY));
                 if (surfaceY > topLayerBottom) {
-                    runs.add(new Protocol.Run(topLayerBottom, surfaceY, 0, surfaceY < relSea ? Math.max(0, maxSky - 5) : 0, topBlock, biomeId));
+                    runs.add(new Protocol.Run(topLayerBottom, surfaceY, 0, topSky, topBlock, biomeId));
                 }
                 if (topLayerBottom > 0) runs.add(new Protocol.Run(0, topLayerBottom, 0, 0, deepBlock, biomeId));
                 columns.add(List.copyOf(runs));

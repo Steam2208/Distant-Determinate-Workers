@@ -178,6 +178,8 @@ public final class DynamicCoreTest {
         planner.refresh(List.of(new DynamicPlanner.Focus(0,0)),reopened,Set.of(),0);
         var first=planner.next(t->true,0);
         check(first!=null&&first.key().detail()==(byte)6&&first.step()==Protocol.STEP_SURFACE&&!first.key().equals(key),"nearest detail 6 surface scheduled first");
+        check(!planner.wanted(new SectionStore.Key((byte)6,7,0),Protocol.STEP_SURFACE),"detail 6 surface capped at 24 chunks");
+        check(planner.wanted(new SectionStore.Key((byte)7,7,0),Protocol.STEP_SURFACE),"detail 7 surface covers 56+ chunks");
         var featOnly=planner.next(t->t.step()==Protocol.STEP_FEATURES,0);
         check(featOnly!=null&&featOnly.key().detail()==(byte)6&&featOnly.step()==Protocol.STEP_FEATURES,"filtered next yields features detail 6");
         check(!featOnly.key().equals(key),"already cached section skipped");

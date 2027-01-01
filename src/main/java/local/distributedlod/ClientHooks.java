@@ -39,7 +39,7 @@ final class ClientHooks {
         return t;
     });
     private static final ExecutorService localWorkerPool = Executors.newFixedThreadPool(
-            Math.max(2, Math.min(6, Runtime.getRuntime().availableProcessors() / 2)),
+            Math.max(2, Math.min(8, Math.max(2, Runtime.getRuntime().availableProcessors() * 2 / 3))),
             r -> {
                 var t = new Thread(r, "dlod-local-worker-" + threadId.getAndIncrement());
                 t.setDaemon(true);

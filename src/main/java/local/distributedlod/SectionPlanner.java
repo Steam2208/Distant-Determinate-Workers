@@ -27,8 +27,8 @@ final class SectionPlanner {
         this.maxPending = maxPending;
         this.retryMillis = retryMillis;
         var list = new ArrayList<Band>();
-        list.add(new Band((byte) 6, Protocol.STEP_SURFACE, Math.min(radiusChunks, 40)));
-        if (radiusChunks > 40)  list.add(new Band((byte) 7, Protocol.STEP_SURFACE, Math.min(radiusChunks, 64)));
+        list.add(new Band((byte) 6, Protocol.STEP_SURFACE, Math.min(radiusChunks, 24)));
+        if (radiusChunks > 24)  list.add(new Band((byte) 7, Protocol.STEP_SURFACE, Math.min(radiusChunks, 64)));
         if (radiusChunks > 64)  list.add(new Band((byte) 8, Protocol.STEP_SURFACE, Math.min(radiusChunks, 128)));
         if (radiusChunks > 128) list.add(new Band((byte) 9, Protocol.STEP_SURFACE, Math.min(radiusChunks, 256)));
         if (radiusChunks > 256) list.add(new Band((byte) 10, Protocol.STEP_SURFACE, radiusChunks));
