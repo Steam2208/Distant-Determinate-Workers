@@ -25,6 +25,8 @@ public final class DhImportTest {
         var stone=DhMergeTest.stub(IBlockStateWrapper.class,"minecraft:stone");
         var biome=DhMergeTest.stub(IBiomeWrapper.class,"minecraft:plains");
         var imported=DhImportData.create(chunk,name->name.equals("minecraft:air")?air:stone,name->biome);
+        check(!imported.isEmpty,"imported source marked non-empty");
+        check(Boolean.TRUE.equals(imported.applyToParent),"imported source marked for parent aggregation");
         int ox=Math.floorMod(cx,4)*16,oz=Math.floorMod(cz,4)*16;
         for(int x=0;x<64;x++)for(int z=0;z<64;z++) {
             var actual=imported.getColumnAtRelPos(x,z);
@@ -60,6 +62,33 @@ public final class DhImportTest {
                 com.seibel.distanthorizons.core.wrapperInterfaces.IWrapperFactory.class,factory);
         for(int[] coords:new int[][]{{0,0},{3,3},{4,4},{-1,-1},{-4,-5},{40,0}})
             for(int minY:new int[]{-64,0,64})test(coords[0],coords[1],minY);
+        // Verify extractRuns clamps LodDataBuilder's exclusiveMaxBuildHeight+1 (385) top air run and preserves light.
+        var built=FullDataSourceV2.createEmpty(DhSectionPos.encode((byte)6,0,0));
+        var testBiome=DhMergeTest.stub(IBiomeWrapper.class,"minecraft:plains");
+        int airId=built.mapping.addIfNotPresentAndGetId(testBiome,testAir);
+        int stoneId=built.mapping.addIfNotPresentAndGetId(testBiome,DhMergeTest.stub(IBlockStateWrapper.class,"minecraft:stone"));
+        var rawPoints=it.unimi.dsi.fastutil.longs.LongArrayList.of(
+                FullDataPointUtil.encode(airId,265,120,(byte)0,(byte)15),
+                FullDataPointUtil.encode(stoneId,120,0,(byte)4,(byte)7));
+        var extracted=DhImportData.extractRuns(built.mapping,rawPoints,384);
+        check(extracted.size()==2,"extractRuns count");
+        check(extracted.get(0).top()==384&&extracted.get(0).bottom()==120&&extracted.get(0).skyLight()==15,"clamped top air run");
+        check(extracted.get(1).top()==120&&extracted.get(1).bottom()==0&&extracted.get(1).blockLight()==4&&extracted.get(1).skyLight()==7,"preserved block/sky light");
+        var roundTrip=Protocol.decode(Protocol.encode(new Protocol.Chunk(0,0,-64,384,Collections.nCopies(256,extracted))));
+        var reimported=DhImportData.create(roundTrip,name->name.equals("minecraft:air")?testAir:DhMergeTest.stub(IBlockStateWrapper.class,name),name->testBiome);
+        check(reimported.getColumnAtRelPos(0,0).size()==2,"reimported extracted column");
+        var chunkA=Protocol.decode(Protocol.encode(new Protocol.Chunk(4,4,-64,384,Collections.nCopies(256,extracted))));
+        var chunkB=Protocol.decode(Protocol.encode(new Protocol.Chunk(5,4,-64,384,Collections.nCopies(256,extracted))));
+        var batched=DhImportData.createBatch(List.of(chunkA,chunkB),name->name.equals("minecraft:air")?testAir:DhMergeTest.stub(IBlockStateWrapper.class,name),name->testBiome);
+        check(!batched.isEmpty&&batched.getColumnAtRelPos(0,0).size()==2&&batched.getColumnAtRelPos(16,0).size()==2,"batched section import populates multiple chunks");
+        check(batched.getColumnAtRelPos(32,0)==null||batched.getColumnAtRelPos(32,0).isEmpty(),"batched section preserves untouched sibling chunks");
+        for(byte secDetail:new byte[]{6,10}) {
+            var secCols=Collections.nCopies(4096,extracted);
+            var sec=Protocol.decodeSection(Protocol.encodeSection(new Protocol.Section(secDetail,1,-1,-64,384,Protocol.STEP_SURFACE,secCols)));
+            var secImported=DhImportData.createSection(sec,name->name.equals("minecraft:air")?testAir:DhMergeTest.stub(IBlockStateWrapper.class,name),name->testBiome);
+            check(!secImported.isEmpty&&Boolean.TRUE.equals(secImported.applyToParent),"imported native section marked non-empty at detail "+secDetail);
+            check(secImported.getColumnAtRelPos(0,0).size()==2&&secImported.getColumnAtRelPos(63,63).size()==2,"imported native section populates all 64x64 columns at detail "+secDetail);
+        }
         System.out.println("DH_IMPORT_TEST_PASS checks="+checks+" (actual DH/client converter; synthetic columns; not renderer or real-world terrain)");
     }
 }

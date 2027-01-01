@@ -35,8 +35,22 @@ def main():
     parser.add_argument('--client-runtime', type=Path, required=True)
     parser.add_argument('--run', type=Path, required=True)
     parser.add_argument('--version', choices=('0.1.2', '0.2.0'), default='0.1.2')
+    parser.add_argument('--radius', type=int, default=None)
+    parser.add_argument('--viewers', type=int, default=1)
     args = parser.parse_args()
     dynamic = args.version == '0.2.0'
+    if args.radius is None:
+        args.radius = 512 if dynamic else 20
+    if args.radius < 1 or args.radius > 512:
+        raise ValueError('--radius must be 1..512')
+    if args.viewers < 1 or args.viewers > 4:
+        raise ValueError('--viewers must be 1..4')
+    viewer_roles = ['viewer' if i == 1 else f'viewer{i}' for i in range(1, args.viewers + 1)]
+    client_roles = ['contributor'] + viewer_roles
+    def client_username(role):
+        if role == 'contributor':
+            return 'LodWorker'
+        return 'LodViewer' if role == 'viewer' else 'LodViewer' + role.removeprefix('viewer')
     server_runtime = args.server_runtime.resolve(strict=True)
     client_runtime = args.client_runtime.resolve(strict=True)
     run = args.run.resolve()
@@ -66,7 +80,7 @@ def main():
     if (servers['coordinator'] / cache_name).exists():
         raise RuntimeError('Refusing existing cache')
     directories = dict(servers)
-    directories.update({role: LAB / ('interactive-' + role + '-' + suffix) for role in ('contributor', 'viewer')})
+    directories.update({role: LAB / ('interactive-' + role + '-' + suffix) for role in client_roles})
     addon = ROOT / ('build/libs/distributed-lod-prototype-' + args.version + '.jar')
     dh = ROOT.parent / 'mods/DistantHorizons-3.5.0-1.21.1-fabric-neoforge.jar'
     sources = [(p, sha256(p)) for p in (addon, dh)]
@@ -74,7 +88,7 @@ def main():
     (run / 'commands').mkdir()
     (run / 'consumed-commands').mkdir()
     (run / 'preserved-server-mods').mkdir()
-    for role in ('contributor', 'viewer'):
+    for role in client_roles:
         directory = directories[role]
         directory.mkdir()
         (directory / 'mods').mkdir()
@@ -115,7 +129,18 @@ def main():
              'directories': {k: str(v) for k, v in directories.items()}, 'processes': {}}
     def launch(role):
         directory = directories[role]
-        vm = ['-Xms512M', '-Xmx2G', '-XX:ActiveProcessorCount=3', '-Ddlod.lab=true',
+        cpus = os.cpu_count() or 4
+        large = dynamic and args.radius >= 128
+        if role == 'worker':
+            proc_cap = str(min(12, max(4, cpus - 4)))
+            heap = '-Xmx4G' if large else '-Xmx3G'
+        elif role == 'coordinator':
+            proc_cap = str(min(4, cpus))
+            heap = '-Xmx4G' if large else '-Xmx2G'
+        else:
+            proc_cap = str(min(6, cpus))
+            heap = '-Xmx3G' if large else '-Xmx2G'
+        vm = ['-Xms512M', heap, '-XX:ActiveProcessorCount=' + proc_cap, '-Ddlod.lab=true',
               '-Ddlod.role=' + (role if role in servers else 'client'),
               '-Xlog:class+load=info:file=interactive-classes-' + suffix + '.log']
         if role in ('worker', 'contributor'):
@@ -125,10 +150,14 @@ def main():
         if role == 'coordinator':
             vm.append('-Ddlod.cacheName=' + cache_name)
             if dynamic:
-                vm += ['-Ddlod.scheduler=dynamic', '-Ddlod.radiusChunks=12',
-                       '-Ddlod.maxCachedChunks=512', '-Ddlod.maxCacheBytes=16777216']
+                cache_entries = '524288' if large else '8192'
+                cache_bytes = '8589934592' if large else '134217728'
+                mem_bytes = '2147483648' if large else '134217728'
+                vm += ['-Ddlod.scheduler=dynamic', '-Ddlod.radiusChunks=' + str(args.radius),
+                       '-Ddlod.maxCachedChunks=' + cache_entries, '-Ddlod.maxCacheBytes=' + cache_bytes,
+                       '-Ddlod.memoryCacheBytes=' + mem_bytes]
         if dynamic and role == 'worker':
-            vm.append('-Ddlod.worker.maxChunks=512')
+            vm.append('-Ddlod.worker.maxChunks=' + ('65536' if large else '8192'))
         if role in servers:
             original = server_runtime / 'libraries/net/neoforged/neoforge/21.1.264/win_args.txt'
             tokens = shlex.split(original.read_text(), comments=True)
@@ -144,7 +173,7 @@ def main():
             tokens += [substitute(value).replace('-DignoreList=client-extra,neoforge-21.1.264.jar',
                        '-DignoreList=client-extra,neoforge-21.1.264.jar,1.21.1.jar')
                        for value in neo['arguments']['jvm']]
-            name = 'LodViewer' if role == 'viewer' else 'LodWorker'
+            name = client_username(role)
             offline_id = bytearray(hashlib.md5(('OfflinePlayer:' + name).encode()).digest())
             offline_id[6] = (offline_id[6] & 15) | 48
             offline_id[8] = (offline_id[8] & 63) | 128
@@ -216,12 +245,19 @@ def main():
         wait_for('worker', 'DLOD_WORKER_WAITING')
         launch('contributor')
         wait_for('contributor', 'DLOD_HANDSHAKE role=worker')
-        launch('viewer')
-        wait_for('viewer', 'DLOD_HANDSHAKE role=viewer')
+        for vr in viewer_roles:
+            launch(vr)
+            wait_for(vr, 'DLOD_HANDSHAKE role=viewer')
         if dynamic:
             # Spectator enables flight for the manual test without changing mod behavior.
-            processes['coordinator'].stdin.write('gamemode spectator LodWorker\ntp LodWorker 0.5 140 40.5 -90 15\n'
-                                                 'gamemode spectator LodViewer\ntp LodViewer 0.5 140 24.5 -90 15\n')
+            cmds = ['gamemode spectator LodWorker', 'tp LodWorker 0.5 140 40.5 -90 15']
+            for idx, vr in enumerate(viewer_roles):
+                uname = client_username(vr)
+                offset_x = 0.5 if idx == 0 else -24.5 * idx
+                offset_z = 24.5 if idx == 0 else -24.5 * idx
+                cmds.append('gamemode spectator ' + uname)
+                cmds.append(f'tp {uname} {offset_x} 140 {offset_z} -90 15')
+            processes['coordinator'].stdin.write('\n'.join(cmds) + '\n')
             processes['coordinator'].stdin.flush()
         else:
             wait_for('coordinator', 'DLOD_BATCH_COMPLETE accepted=16', timeout=300)
@@ -231,10 +267,10 @@ def main():
         while time.monotonic() < end:
             check_alive()
             commands()
-            counts = {role: sum('DLOD_IMPORTED ' in line for line in lines[role]) for role in ('contributor', 'viewer')}
+            counts = {role: sum('DLOD_IMPORTED ' in line for line in lines[role]) for role in client_roles}
             acks = sum('DLOD_CLIENT_ACK ' in line for line in lines['coordinator'])
             accepted = sum('DLOD_ACCEPTED ' in line for line in lines['coordinator'])
-            if accepted >= required_accepted and min(counts.values()) >= minimum and acks >= 2 * minimum:
+            if accepted >= required_accepted and min(counts.values()) >= minimum and acks >= len(client_roles) * minimum:
                 break
             time.sleep(.25)
         else:
@@ -256,7 +292,7 @@ def main():
         print('INTERACTIVE_FAILED ' + repr(exc), flush=True)
         raise
     finally:
-        for role in ('viewer', 'contributor'):
+        for role in reversed(client_roles):
             child = processes.get(role)
             if child is not None and child.poll() is None:
                 control = directories[role] / 'dlod-control.txt'

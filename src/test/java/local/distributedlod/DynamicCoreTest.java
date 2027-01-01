@@ -54,10 +54,15 @@ public final class DynamicCoreTest {
         var bounded=new DynamicPlanner(2,3,3,1000);
         for(int i=0;i<300;i++){bounded.refresh(List.of(new DynamicPlanner.Focus(i*5,-i*5)),i);var item=bounded.next(i);bounded.complete(item);check(bounded.rememberedCount()<=3,"movement history bounded");}
         rejects(()->new DynamicPlanner(0,1,1,1000),"zero radius");
-        rejects(()->new DynamicPlanner(33,1,1,1000),"radius cap");
+        rejects(()->new DynamicPlanner(513,1,1,1000),"radius cap");
         rejects(()->new DynamicPlanner(1,4097,65536,1000),"pending cap");
         rejects(()->new DynamicPlanner(1,2,1,1000),"remembered cap");
         rejects(()->new DynamicPlanner(1,1,1,999),"retry cap");
+        var large=new DynamicPlanner(512,256,65536,60000);
+        large.refresh(List.of(new DynamicPlanner.Focus(0,0),new DynamicPlanner.Focus(100,-100)),0);
+        check(large.pendingCount()==256,"512-radius planner fills pending via concentric rings");
+        check(large.next(0).equals(new DynamicPlanner.Pos(0,0)),"512-radius nearest center");
+        check(large.wanted(new DynamicPlanner.Pos(512,512))&&!large.wanted(new DynamicPlanner.Pos(613,0)),"512-radius bounds");
     }
     static void policyTests() {
         check(!RealChunkPolicy.blocksPreliminary(false,false,null),"absent chunk eligible");
@@ -86,6 +91,25 @@ public final class DynamicCoreTest {
         state.begin(new DynamicPlanner.Pos(3,3),50000);state.cancelPending();check(state.pending()==null,"movement cancels delivery window");
         for(int i=0;i<20;i++)state.skip(new DynamicPlanner.Pos(i,i));
         check(state.rememberedCount()<=4,"delivery history bounded");
+        var win=new DeliveryState(16,4);
+        var w1=win.begin(new DynamicPlanner.Pos(1,0),0);var w2=win.begin(new DynamicPlanner.Pos(2,0),0);
+        check(win.hasSlot()&&win.inFlightCount()==2,"multi-window accepts multiple in-flight imports");
+        win.begin(new DynamicPlanner.Pos(3,0),0);win.begin(new DynamicPlanner.Pos(4,0),0);
+        check(!win.hasSlot(),"window full at limit 4");
+        rejects(()->win.begin(new DynamicPlanner.Pos(5,0),0),"multi-window rejects 5th");
+        check(win.acknowledge(w2.token(),"imported:2,0")&&win.hasSlot()&&win.inFlightCount()==3,"out-of-order ACK frees window slot");
+        win.cancelOutOfRange(q->q.x()>=3);
+        check(win.inFlightCount()==2&&win.eligible(w1.pos(),1),"out-of-range cancellation removes only leaving entries");
+        var upgradeState=new DeliveryState(16,4);var upPos=new DynamicPlanner.Pos(7,7);
+        check(upgradeState.isUnseen(upPos),"new coordinate reported unseen");
+        var sDeliv=upgradeState.begin(upPos,Protocol.STEP_SURFACE,0);
+        check(upgradeState.acknowledge(sDeliv.token(),"imported:7,7"),"surface ACK");
+        check(!upgradeState.isUnseen(upPos),"acknowledged surface no longer unseen");
+        check(!upgradeState.eligible(upPos,Protocol.STEP_SURFACE,1),"same surface step suppressed after ACK");
+        check(upgradeState.eligible(upPos,Protocol.STEP_FEATURES,1),"upgraded FEATURES step re-eligible after surface ACK");
+        var fDeliv=upgradeState.begin(upPos,Protocol.STEP_FEATURES,2);
+        check(upgradeState.acknowledge(fDeliv.token(),"imported:7,7"),"features ACK");
+        check(!upgradeState.eligible(upPos,Protocol.STEP_FEATURES,3),"FEATURES step suppressed after ACK");
     }
     static void storeTests() throws Exception {
         Path base=Files.createTempDirectory(Path.of("build"),"dynamic-core-test-");
@@ -108,14 +132,67 @@ public final class DynamicCoreTest {
         rejects(()->new ChunkStore(base.resolve("wrong"),2,56000),"cache filename mismatch");
         rejects(()->new ChunkStore(base,0,56000),"invalid cache count");
         rejects(()->new ChunkStore(base.resolve("good"),1,56000),"restart rejects lowered entry budget");
-        var byteLimited=new ChunkStore(base.resolve("byte-limit"),10,Protocol.MAX_COMPRESSED);
+        var byteLimited=new ChunkStore(base.resolve("byte-limit"),10,Protocol.MAX_CHUNK_COMPRESSED);
         byteLimited.put(pos,data);
         check(!byteLimited.hasCapacity(),"reserve complete next packet within byte budget");
         rejects(()->byteLimited.put(new DynamicPlanner.Pos(2,2),fixture(2,2,99)),"byte budget pauses additions");
+        check(byteLimited.remove(pos)&&!byteLimited.contains(pos)&&byteLimited.size()==0&&byteLimited.bytes()==0,"explicit remove clears cache entry and reclaims budget");
+        check(!byteLimited.remove(pos),"duplicate remove returns false");
+        byteLimited.put(pos,fixture(-1,5,102));
+        check(byteLimited.contains(pos)&&byteLimited.size()==1,"removed coordinate can accept new payload");
+        check(byteLimited.memoryBytes()==byteLimited.bytes()&&byteLimited.memoryEntries()==1,"RAM buffer tracks hot entry");
+        var staged=new ChunkStore(base.resolve("two-pass"),4,100_000);
+        var up=new DynamicPlanner.Pos(9,9);
+        byte[] sData=Protocol.encode(new Protocol.Chunk(9,9,-64,384,Collections.nCopies(256,
+                List.of(new Protocol.Run(80,384,0,15,"minecraft:air","minecraft:plains"),
+                        new Protocol.Run(0,80,0,0,"minecraft:stone","minecraft:plains"))),Protocol.STEP_SURFACE));
+        byte[] fData=fixture(9,9,110);
+        staged.put(up,sData);
+        check(staged.step(up)==Protocol.STEP_SURFACE&&Arrays.equals(staged.get(up),sData),"surface step cached");
+        staged.put(up,fData);
+        check(staged.step(up)==Protocol.STEP_FEATURES&&staged.size()==1&&Arrays.equals(staged.get(up),fData),"FEATURES upgrades SURFACE in place");
+        rejects(()->staged.put(up,sData),"cannot downgrade FEATURES back to SURFACE");
+        var reopenedTwoPass=new ChunkStore(base.resolve("two-pass"),4,100_000);
+        check(reopenedTwoPass.step(up)==Protocol.STEP_FEATURES&&Arrays.equals(reopenedTwoPass.get(up),fData),"reopened store restores upgraded step");
         System.out.println("DYNAMIC_TEST_EVIDENCE "+base.toAbsolutePath());
     }
+    static void sectionTests() throws Exception {
+        Path base=Files.createTempDirectory(Path.of("build"),"section-core-test-");
+        var colSurf=List.of(new Protocol.Run(90,384,0,15,"minecraft:air","minecraft:plains"),
+                new Protocol.Run(0,90,0,0,"minecraft:stone","minecraft:plains"));
+        var colFeat=List.of(new Protocol.Run(110,384,0,15,"minecraft:air","minecraft:plains"),
+                new Protocol.Run(0,110,0,0,"minecraft:stone","minecraft:plains"));
+        byte[] sSurf=Protocol.encodeSection(new Protocol.Section((byte)6,0,0,-64,384,Protocol.STEP_SURFACE,Collections.nCopies(4096,colSurf)));
+        byte[] sFeat=Protocol.encodeSection(new Protocol.Section((byte)6,0,0,-64,384,Protocol.STEP_FEATURES,Collections.nCopies(4096,colFeat)));
+        var key=new SectionStore.Key((byte)6,0,0);
+        var store=new SectionStore(base.resolve("sec-store"),8,10_000_000);
+        store.put(key,sSurf);
+        check(store.step(key)==Protocol.STEP_SURFACE&&Arrays.equals(store.get(key),sSurf),"section store caches surface");
+        store.put(key,sFeat);
+        check(store.step(key)==Protocol.STEP_FEATURES&&store.size()==1&&Arrays.equals(store.get(key),sFeat),"section store upgrades to features");
+        rejects(()->store.put(key,sSurf),"section store rejects downgrade");
+        var reopened=new SectionStore(base.resolve("sec-store"),8,10_000_000);
+        check(reopened.step(key)==Protocol.STEP_FEATURES&&reopened.size()==1,"reopened section store restores state");
+
+        var planner=new SectionPlanner(512,24,4096,60000);
+        planner.refresh(List.of(new DynamicPlanner.Focus(0,0)),reopened,Set.of(),0);
+        var first=planner.next(t->true,0);
+        check(first!=null&&first.key().detail()==(byte)6&&first.step()==Protocol.STEP_SURFACE&&!first.key().equals(key),"nearest detail 6 surface scheduled first");
+        var featOnly=planner.next(t->t.step()==Protocol.STEP_FEATURES,0);
+        check(featOnly!=null&&featOnly.key().detail()==(byte)6&&featOnly.step()==Protocol.STEP_FEATURES,"filtered next yields features detail 6");
+        check(!featOnly.key().equals(key),"already cached section skipped");
+
+        var secDelivery=new SectionDeliveryState(16,4);
+        var coarse=new SectionStore.Key((byte)10,0,0);
+        check(secDelivery.isUnseen(coarse),"unseen section reported");
+        var pending=secDelivery.begin(coarse,Protocol.STEP_SURFACE,0);
+        check(!secDelivery.acknowledge(pending.token(),"imported-sec:6,0,0"),"mismatched section detail ACK rejected");
+        check(secDelivery.acknowledge(pending.token(),"imported-sec:10,0,0"),"matching section ACK accepted");
+        check(!secDelivery.isUnseen(coarse)&&!secDelivery.eligible(coarse,Protocol.STEP_SURFACE,1),"acked surface suppressed");
+        check(secDelivery.eligible(coarse,Protocol.STEP_FEATURES,1),"features upgrade eligible");
+    }
     public static void main(String[] args) throws Exception {
-        plannerTests();policyTests();deliveryTests();storeTests();
+        plannerTests();policyTests();deliveryTests();storeTests();sectionTests();
         System.out.println("DYNAMIC_CORE_TEST_PASS checks="+checks);
     }
 }

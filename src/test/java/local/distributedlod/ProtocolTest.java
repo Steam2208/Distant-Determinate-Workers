@@ -11,11 +11,21 @@ public final class ProtocolTest {
         var c=new Protocol.Chunk(40,0,-64,384,columns);
         byte[] a=Protocol.encode(c),b=Protocol.encode(c);
         check(Arrays.equals(a,b));check(Protocol.decode(a).equals(c));check(Protocol.PROFILE.length()==64);
+        var surf=new Protocol.Chunk(40,0,-64,384,columns,Protocol.STEP_SURFACE);
+        check(Protocol.decode(Protocol.encode(surf)).equals(surf));
+        try{Protocol.encode(new Protocol.Chunk(40,0,-64,384,columns,(byte)99));throw new AssertionError();}catch(IOException expected){checks++;}
         byte[] damaged=a.clone();damaged[damaged.length/2]^=1;rejects(damaged);
         rejects(new byte[0]);rejects(new byte[Protocol.MAX_COMPRESSED+1]);rejects(Arrays.copyOf(a,a.length/2));
         var bad=new ArrayList<>(columns);bad.set(0,List.of(new Protocol.Run(1,384,0,15,"minecraft:air","minecraft:plains")));
         try{Protocol.encode(new Protocol.Chunk(40,0,-64,384,bad));throw new AssertionError();}catch(IOException expected){checks++;}
         check(!Protocol.digest(a).equals(Protocol.digest(new byte[]{1})));
-        System.out.println("PROTOCOL_TEST_PASS checks="+checks+" encodedBytes="+a.length+" profile="+Protocol.PROFILE);
+        check(!Protocol.isSection(a));
+        var secCols=new ArrayList<List<Protocol.Run>>(4096);
+        for(int i=0;i<4096;i++)secCols.add(List.of(new Protocol.Run(100,384,0,15,"minecraft:air","minecraft:plains"),new Protocol.Run(0,100,0,0,"minecraft:stone","minecraft:plains")));
+        var sec=new Protocol.Section((byte)10,1,-2,-64,384,Protocol.STEP_SURFACE,secCols);
+        byte[] sA=Protocol.encodeSection(sec),sB=Protocol.encodeSection(sec);
+        check(Arrays.equals(sA,sB));check(Protocol.isSection(sA));check(Protocol.decodeSection(sA).equals(sec));
+        try{Protocol.encodeSection(new Protocol.Section((byte)5,0,0,-64,384,Protocol.STEP_SURFACE,secCols));throw new AssertionError();}catch(IOException expected){checks++;}
+        System.out.println("PROTOCOL_TEST_PASS checks="+checks+" encodedBytes="+a.length+" sectionBytes="+sA.length+" profile="+Protocol.PROFILE);
     }
 }

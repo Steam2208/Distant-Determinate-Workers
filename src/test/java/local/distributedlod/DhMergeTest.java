@@ -1,5 +1,6 @@
 package local.distributedlod;
 
+import com.seibel.distanthorizons.core.config.Config;
 import com.seibel.distanthorizons.core.dataObjects.fullData.sources.FullDataSourceV2;
 import com.seibel.distanthorizons.core.wrapperInterfaces.block.IBlockStateWrapper;
 import com.seibel.distanthorizons.core.wrapperInterfaces.world.IBiomeWrapper;
@@ -16,10 +17,14 @@ public final class DhMergeTest {
     static void check(boolean b,String label){if(!b)throw new AssertionError(label);checks++;}
     @SuppressWarnings("unchecked")
     static <T>T stub(Class<T> type,String name){
+        boolean air=name.equals("AIR")||name.equals("minecraft:air");
         return (T)Proxy.newProxyInstance(type.getClassLoader(),new Class[]{type},(p,m,a)->{
             if(m.getName().equals("getSerialString")||m.getName().equals("getName")||m.getName().equals("toString"))return name;
             if(m.getName().equals("hashCode"))return name.hashCode();
             if(m.getName().equals("equals"))return p==a[0];
+            if(m.getName().equals("isAir"))return air;
+            if(m.getName().equals("isFullBlock")||m.getName().equals("isSolid")||m.getName().equals("isFaceFull"))return !air;
+            if(m.getName().equals("getOpacity"))return air?0:16;
             if(m.getReturnType()==boolean.class)return false;
             if(m.getReturnType()==int.class)return 0;
             if(m.getReturnType()==byte.class)return (byte)0;
@@ -51,6 +56,41 @@ public final class DhMergeTest {
         var coarse=FullDataSourceV2.createEmpty(DhSectionPos.encode((byte)7,0,0));
         coarse.updateFromDataSource(target);
         check(coarse.getColumnAtRelPos(0,0)!=null,"parent aggregation empty");
+
+        // Verify DhImportData propagates non-empty and applyToParent flags into target and VISUALLY_EQUAL preserves surface.
+        var testAir=stub(IBlockStateWrapper.class,"minecraft:air");
+        var factory=(com.seibel.distanthorizons.core.wrapperInterfaces.IWrapperFactory)Proxy.newProxyInstance(
+                DhMergeTest.class.getClassLoader(),new Class[]{com.seibel.distanthorizons.core.wrapperInterfaces.IWrapperFactory.class},
+                (proxy,method,values)->{
+                    if(method.getName().equals("getAirBlockStateWrapper"))return testAir;
+                    if(method.getName().equals("getDelayedSetupComplete"))return true;
+                    if(method.getReturnType()==boolean.class)return false;
+                    return null;
+                });
+        com.seibel.distanthorizons.core.dependencyInjection.SingletonInjector.INSTANCE.bind(
+                com.seibel.distanthorizons.core.wrapperInterfaces.IWrapperFactory.class,factory);
+        var previousCompression=Config.Common.LodBuilding.worldCompression.get();
+        try {
+            Config.Common.LodBuilding.worldCompression.setWithoutSaving(EDhApiWorldCompressionMode.VISUALLY_EQUAL);
+            var col=java.util.List.of(
+                    new Protocol.Run(120,384,0,15,"minecraft:air","minecraft:plains"),
+                    new Protocol.Run(119,120,0,15,"minecraft:grass_block","minecraft:plains"),
+                    new Protocol.Run(115,119,0,0,"minecraft:dirt","minecraft:plains"),
+                    new Protocol.Run(0,115,0,0,"minecraft:stone","minecraft:plains"));
+            var chunk=new Protocol.Chunk(0,0,-64,384,java.util.Collections.nCopies(256,col));
+            var imported=DhImportData.create(chunk,n->stub(IBlockStateWrapper.class,n),n->stub(IBiomeWrapper.class,n));
+            var merged=FullDataSourceV2.createEmpty(pos);
+            merged.updateFromDataSource(imported);
+            check(!merged.isEmpty,"merged source marked non-empty");
+            check(Boolean.TRUE.equals(merged.applyToParent),"applyToParent propagated through updateFromDataSource");
+            var center=merged.getColumnAtRelPos(2,2);
+            check(center!=null&&center.size()==3,"VISUALLY_EQUAL collapsed hidden dirt while keeping 3 spans");
+            long surface=center.getLong(1);
+            check(FullDataPointUtil.getBottomY(surface)==115&&FullDataPointUtil.getHeight(surface)==5,"surface top preserved across hidden-layer merge");
+            check(merged.mapping.getBlockStateWrapper(FullDataPointUtil.getId(surface)).getSerialString().equals("minecraft:grass_block"),"surface grass block preserved");
+        } finally {
+            Config.Common.LodBuilding.worldCompression.setWithoutSaving(previousCompression);
+        }
         System.out.println("DH_MERGE_TEST_PASS checks="+checks+" (actual FullDataSourceV2; mock wrappers; not a rendering/restart test)");
     }
 }

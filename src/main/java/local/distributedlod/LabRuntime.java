@@ -5,12 +5,17 @@ import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.codec.StreamCodec;
 import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.core.BlockPos;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.LevelAccessor;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.entity.player.PlayerEvent;
+import net.neoforged.neoforge.event.level.BlockEvent;
+import net.neoforged.neoforge.event.level.ExplosionEvent;
 import net.neoforged.neoforge.event.server.ServerStartedEvent;
 import net.neoforged.neoforge.event.tick.ServerTickEvent;
 import net.neoforged.neoforge.network.PacketDistributor;
@@ -57,6 +62,23 @@ final class LabRuntime {
         NeoForge.EVENT_BUS.addListener(this::login);
         NeoForge.EVENT_BUS.addListener(this::logout);
         NeoForge.EVENT_BUS.addListener(this::tick);
+        if (dynamic != null) {
+            NeoForge.EVENT_BUS.addListener((BlockEvent.BreakEvent ev) -> { if (!ev.isCanceled()) onBlockEdit(ev.getLevel(), ev.getPos()); });
+            NeoForge.EVENT_BUS.addListener((BlockEvent.EntityPlaceEvent ev) -> { if (!ev.isCanceled()) onBlockEdit(ev.getLevel(), ev.getPos()); });
+            NeoForge.EVENT_BUS.addListener((ExplosionEvent.Detonate ev) -> {
+                if (!(ev.getLevel() instanceof ServerLevel sl) || sl != sl.getServer().overworld()) return;
+                var seen = new HashSet<Long>();
+                for (var bp : ev.getAffectedBlocks()) {
+                    long key = ChunkPos.asLong(bp.getX() >> 4, bp.getZ() >> 4);
+                    if (seen.add(key)) dynamic.markModified(sl.getServer(), bp.getX() >> 4, bp.getZ() >> 4);
+                }
+            });
+        }
+    }
+    private static void onBlockEdit(LevelAccessor level, BlockPos pos) {
+        if (dynamic != null && level instanceof ServerLevel sl && sl == sl.getServer().overworld()) {
+            dynamic.markModified(sl.getServer(), pos.getX() >> 4, pos.getZ() >> 4);
+        }
     }
     void register(RegisterPayloadHandlersEvent e) {
         var r=e.registrar("prototype-2");
@@ -87,9 +109,10 @@ final class LabRuntime {
     }
     void tick(ServerTickEvent.Post e) {
         if(ROLE.equals("worker")){Worker.tick(e.getServer());return;}
-        if(!ROLE.equals("coordinator")||++ticks%20!=0) return;
+        if(!ROLE.equals("coordinator"))return;
         var server=e.getServer();
         if(dynamic!=null) {dynamic.tick(server);return;}
+        if(++ticks%20!=0)return;
         if(active!=null) {if(System.currentTimeMillis()>active.deadline){LOG.warn("DLOD_LEASE_EXPIRED {}",active.id);active=null;}else return;}
         if(checking||nextTask>=16||ready.size()<2) return;
         var owner=ready.entrySet().stream().filter(Map.Entry::getValue).map(Map.Entry::getKey).findFirst().orElse(null);

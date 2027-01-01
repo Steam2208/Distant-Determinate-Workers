@@ -2,180 +2,349 @@ package local.distributedlod;
 
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.world.level.ChunkPos;
 import net.neoforged.neoforge.network.PacketDistributor;
-import java.nio.file.Path;
+import java.io.IOException;
+import java.nio.file.*;
 import java.util.*;
 
-/** First dynamic lab coordinator: bounded planning, one lease, disk cache and ACK-paced delivery. */
+/** Dynamic lab coordinator: pure conductor and bounded LOD DB scheduling native DH sections (detail 10..6). */
 final class DynamicCoordinator {
-    private static final int RADIUS = Integer.getInteger("dlod.radiusChunks", 12);
-    private static final int CACHE_ENTRIES = Integer.getInteger("dlod.maxCachedChunks", 4096);
-    private static final long CACHE_BYTES = Long.getLong("dlod.maxCacheBytes", 64L * 1024 * 1024);
-    private final DynamicPlanner planner = new DynamicPlanner(RADIUS, 1024, 65536, 60000);
-    private final Map<UUID, DeliveryState> deliveries = new HashMap<>();
-    private final Set<UUID> deliveryChecks = new HashSet<>();
-    private final Path directory;
-    private ChunkStore store;
-    private Lease active;
-    private DynamicPlanner.Pos probe;
-    private int cycles, cursor, accepted;
-    private record Lease(UUID token, UUID owner, DynamicPlanner.Pos pos, long deadline) {}
-    DynamicCoordinator(Path directory) { this.directory = directory; }
-    static long now() { return System.nanoTime() / 1_000_000; }
-    String hello() { return "dynamic:" + RADIUS; }
-    void start() {
-        try { store = new ChunkStore(directory, CACHE_ENTRIES, CACHE_BYTES); }
-        catch (Exception error) { throw new IllegalStateException("Cannot open bounded dynamic cache", error); }
-        LabRuntime.LOG.info("DLOD_DYNAMIC_STARTED radiusChunks={} queueLimit=1024 cacheEntries={} cacheBytes={} restored={}",
-                RADIUS, CACHE_ENTRIES, CACHE_BYTES, store.size());
-    }
-    void logout(ServerPlayer player) {
-        deliveries.remove(player.getUUID()); deliveryChecks.remove(player.getUUID());
-        if (active != null && active.owner.equals(player.getUUID())) cancel(player.getServer(), false, "disconnect");
-    }
-    void tick(MinecraftServer server) {
-        long time = now(); cycles++;
-        var players = server.getPlayerList().getPlayers().stream()
-                .filter(p -> LabRuntime.ready.containsKey(p.getUUID()) && p.level() == server.overworld()).toList();
-        planner.refresh(players.stream().map(p -> new DynamicPlanner.Focus(p.chunkPosition().x, p.chunkPosition().z)).toList(), time);
-        if (active != null && (!planner.wanted(active.pos) || !LabRuntime.ready.containsKey(active.owner)
-                || time >= active.deadline)) cancel(server, time >= active.deadline, "moved-disconnected-or-expired");
-        pump(server, players, time);
-        if (cycles % 20 == 0) LabRuntime.LOG.info("DLOD_DYNAMIC_STATUS clients={} pending={} active={} accepted={} cached={} bytes={}",
-                players.size(), planner.pendingCount(), active != null, accepted, store.size(), store.bytes());
-        if (active != null || probe != null || players.isEmpty()) return;
-        var owner = players.stream().filter(p -> Boolean.TRUE.equals(LabRuntime.ready.get(p.getUUID()))).findFirst().orElse(null);
-        if (owner == null) return;
-        // At most four cheap cached selections, and at most one new disk probe per second.
-        for (int i = 0; i < 4; i++) {
-            var pos = planner.next(time);
-            if (pos == null) return;
-            if (store.contains(pos)) { planner.complete(pos); continue; }
-            if (!store.hasCapacity()) {
-                planner.release(pos);
-                if (cycles % 60 == 0) LabRuntime.LOG.warn("DLOD_BUDGET_PAUSED cache entry/byte limit; cached delivery remains enabled");
-                return;
-            }
-            probe = pos;
-            var level = server.overworld();
-            level.getChunkSource().chunkMap.read(new ChunkPos(pos.x(), pos.z())).whenComplete((tag, error) -> server.execute(() -> {
-                if (!pos.equals(probe)) return;
-                probe = null;
-                if (error != null) { planner.defer(pos, now()); LabRuntime.LOG.warn("DLOD_DISK_CHECK_FAILED {},{}", pos.x(), pos.z(), error); return; }
-                if (!planner.wanted(pos)) { planner.release(pos); return; }
-                if (RealChunkPolicy.blocksPreliminary(level.hasChunk(pos.x(), pos.z()), tag.isPresent(), tag.map(t -> t.getString("Status")).orElse(null))) {
-                    planner.complete(pos); return;
-                }
-                if (!LabRuntime.ready.containsKey(owner.getUUID()) || server.getPlayerList().getPlayer(owner.getUUID()) != owner) {
-                    planner.release(pos); return;
-                }
-                active = new Lease(UUID.randomUUID(), owner.getUUID(), pos, now() + 180000);
-                send(owner, LabRuntime.TASK, active.token, pos.x() + "," + pos.z(), new byte[0]);
-                LabRuntime.LOG.info("DLOD_TASK {} {},{} owner={} mode=dynamic", active.token, pos.x(), pos.z(), owner.getGameProfile().getName());
-            }));
-            return;
+    private static final int RADIUS = Integer.getInteger("dlod.radiusChunks", 20);
+    private static final int FEATURES_RADIUS = Integer.getInteger("dlod.featuresRadiusChunks", 24);
+    private static final int CACHE_ENTRIES = Integer.getInteger("dlod.maxCachedChunks", 8192);
+    private static final long CACHE_BYTES = Long.getLong("dlod.maxCacheBytes", 256L * 1024 * 1024);
+    private static final int WORKER_WINDOW = Math.max(1, Math.min(48, Integer.getInteger("dlod.workerWindow", 24)));
+    private static final int IMPORT_WINDOW = Math.max(1, Math.min(128, Integer.getInteger("dlod.importWindow", 64)));
+
+    enum WorkerPlan {
+        NONE(false, false), SURFACE(true, false), CHUNKS(false, true), BOTH(true, true);
+        final boolean surface, chunks;
+        WorkerPlan(boolean surface, boolean chunks) { this.surface = surface; this.chunks = chunks; }
+        boolean accepts(byte step) { return step == Protocol.STEP_SURFACE ? surface : chunks; }
+        static WorkerPlan parse(String wireRole) {
+            return switch (wireRole) {
+                case "viewer" -> NONE;
+                case "worker:surface" -> SURFACE;
+                case "worker:chunks" -> CHUNKS;
+                case "worker", "worker:both" -> BOTH;
+                default -> null;
+            };
         }
     }
+
+    private final SectionPlanner planner = new SectionPlanner(RADIUS, FEATURES_RADIUS, 4096, 60000);
+    private final Map<UUID, WorkerPlan> workerPlans = new HashMap<>();
+    private final Map<UUID, SectionDeliveryState> deliveries = new HashMap<>();
+    private final LinkedHashSet<DynamicPlanner.Pos> modifiedChunks = new LinkedHashSet<>();
+    private final Map<UUID, Lease> activeLeases = new LinkedHashMap<>();
+    private final Set<SectionStore.Key> activeKeys = new HashSet<>();
+    private final Path directory;
+    private final Path modifiedFile;
+    private SectionStore store;
+    private List<DynamicPlanner.Focus> lastFoci = List.of();
+    private int cycles, cursor, workerCursor, accepted, acceptedSurface, acceptedChunks;
+
+    private record Lease(UUID token, UUID owner, SectionPlanner.Task task, long deadline) {}
+
+    DynamicCoordinator(Path directory) {
+        this.directory = directory;
+        this.modifiedFile = directory.resolve("profile-" + Protocol.PROFILE + "-modified.txt");
+    }
+
+    static long now() { return System.nanoTime() / 1_000_000; }
+    String hello() { return "dynamic:" + RADIUS; }
+
+    void start() {
+        try {
+            store = new SectionStore(directory, CACHE_ENTRIES, CACHE_BYTES);
+            if (Files.isRegularFile(modifiedFile, LinkOption.NOFOLLOW_LINKS)) {
+                for (String line : Files.readAllLines(modifiedFile)) {
+                    String trimmed = line.trim();
+                    if (trimmed.isEmpty()) continue;
+                    String[] parts = trimmed.split(",");
+                    if (parts.length != 2) continue;
+                    var pos = new DynamicPlanner.Pos(Integer.parseInt(parts[0]), Integer.parseInt(parts[1]));
+                    if (DynamicPlanner.valid(pos.x(), pos.z())) {
+                        modifiedChunks.add(pos);
+                        store.remove(new SectionStore.Key((byte) 6, Math.floorDiv(pos.x(), 4), Math.floorDiv(pos.z(), 4)));
+                    }
+                }
+            }
+        } catch (Exception error) {
+            throw new IllegalStateException("Cannot open bounded section cache", error);
+        }
+        LabRuntime.LOG.info("DLOD_DYNAMIC_STARTED radiusChunks={} featuresRadius={} cacheEntries={} cacheBytes={} restored={} modified={}",
+                RADIUS, FEATURES_RADIUS, CACHE_ENTRIES, CACHE_BYTES, store.size(), modifiedChunks.size());
+    }
+
+    void logout(ServerPlayer player) {
+        workerPlans.remove(player.getUUID());
+        deliveries.remove(player.getUUID());
+        for (var lease : List.copyOf(activeLeases.values())) {
+            if (lease.owner.equals(player.getUUID())) cancelLease(player.getServer(), lease, false, "disconnect");
+        }
+    }
+
+    void markModified(MinecraftServer server, int cx, int cz) {
+        if (!DynamicPlanner.valid(cx, cz)) return;
+        var pos = new DynamicPlanner.Pos(cx, cz);
+        boolean added = modifiedChunks.add(pos);
+        while (modifiedChunks.size() > 65536) modifiedChunks.remove(modifiedChunks.iterator().next());
+        if (added) {
+            try {
+                Files.createDirectories(modifiedFile.getParent());
+                Files.writeString(modifiedFile, cx + "," + cz + "\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+            } catch (IOException error) { LabRuntime.LOG.warn("DLOD_MODIFIED_PERSIST_FAILED {},{}", cx, cz, error); }
+        }
+        var fineKey = new SectionStore.Key((byte) 6, Math.floorDiv(cx, 4), Math.floorDiv(cz, 4));
+        if (store != null) {
+            try {
+                if (store.remove(fineKey)) LabRuntime.LOG.info("DLOD_CACHE_INVALIDATED sec=6:{},{}", fineKey.sx(), fineKey.sz());
+            } catch (IOException error) { LabRuntime.LOG.warn("DLOD_CACHE_INVALIDATE_FAILED {},{}", cx, cz, error); }
+        }
+        planner.complete(new SectionPlanner.Task(fineKey, Protocol.STEP_SURFACE));
+        planner.complete(new SectionPlanner.Task(fineKey, Protocol.STEP_FEATURES));
+        for (var state : deliveries.values()) state.skip(fineKey);
+        if (activeKeys.contains(fineKey)) {
+            for (var lease : List.copyOf(activeLeases.values())) {
+                if (lease.task.key().equals(fineKey)) cancelLease(server, lease, false, "modified");
+            }
+        }
+    }
+
+    void tick(MinecraftServer server) {
+        long time = now();
+        cycles++;
+        var players = server.getPlayerList().getPlayers().stream()
+                .filter(p -> LabRuntime.ready.containsKey(p.getUUID()) && p.level() == server.overworld()).toList();
+        var foci = players.stream().map(p -> new DynamicPlanner.Focus(p.chunkPosition().x, p.chunkPosition().z)).toList();
+        if (!foci.equals(lastFoci) || cycles % 10 == 1) {
+            planner.refresh(foci, store, modifiedChunks, time);
+            lastFoci = foci;
+        }
+        for (var lease : List.copyOf(activeLeases.values())) {
+            if (!planner.wanted(lease.task.key(), lease.task.step())
+                    || !LabRuntime.ready.containsKey(lease.owner) || time >= lease.deadline) {
+                cancelLease(server, lease, time >= lease.deadline, "moved-disconnected-or-expired");
+            }
+        }
+        pump(server, players, time);
+        if (cycles % 200 == 0) {
+            LabRuntime.LOG.info("DLOD_DYNAMIC_STATUS clients={} pending={} active={} accepted={} surface={} features={} cached={} bytes={} ramBytes={}",
+                    players.size(), planner.pendingCount(), activeLeases.size(), accepted, acceptedSurface, acceptedChunks,
+                    store.size(), store.bytes(), store.memoryBytes());
+        }
+        if (players.isEmpty()) return;
+        var workers = players.stream().filter(p -> Boolean.TRUE.equals(LabRuntime.ready.get(p.getUUID()))).toList();
+        if (!workers.isEmpty()) dispatchNext(server, workers, time);
+    }
+
+    private int leasesFor(UUID owner) {
+        int count = 0;
+        for (var lease : activeLeases.values()) if (lease.owner.equals(owner)) count++;
+        return count;
+    }
+
+    private boolean reserveCapacity(SectionStore.Key key) {
+        int extraEntries = store.contains(key) ? 0 : 1;
+        int projected = store.size() + activeLeases.size() + extraEntries;
+        long projectedBytes = store.bytes() + (long) activeLeases.size() * Protocol.MAX_COMPRESSED;
+        return projected <= CACHE_ENTRIES && projectedBytes + Protocol.MAX_COMPRESSED <= CACHE_BYTES;
+    }
+
+    private void dispatchNext(MinecraftServer server, List<ServerPlayer> workers, long time) {
+        int count = workers.size();
+        int start = Math.floorMod(workerCursor++, count);
+        for (int wi = 0; wi < count; wi++) {
+            var owner = workers.get((start + wi) % count);
+            if (!LabRuntime.ready.containsKey(owner.getUUID()) || server.getPlayerList().getPlayer(owner.getUUID()) != owner) continue;
+            var plan = workerPlans.getOrDefault(owner.getUUID(), WorkerPlan.NONE);
+            if (!plan.surface && !plan.chunks) continue;
+            int inFlight = leasesFor(owner.getUUID());
+            while (inFlight < WORKER_WINDOW) {
+                var task = planner.next(t -> plan.accepts(t.step()) && !activeKeys.contains(t.key()), time);
+                if (task == null) break;
+                if (store.step(task.key()) >= task.step()) {
+                    planner.complete(task);
+                    continue;
+                }
+                if (!reserveCapacity(task.key())) {
+                    planner.release(task);
+                    if (cycles % 300 == 0) LabRuntime.LOG.warn("DLOD_BUDGET_PAUSED cache entry/byte limit; cached delivery remains enabled");
+                    return;
+                }
+                var lease = new Lease(UUID.randomUUID(), owner.getUUID(), task, time + 180000);
+                activeLeases.put(lease.token(), lease);
+                activeKeys.add(task.key());
+                inFlight++;
+                String stageCode = task.step() == Protocol.STEP_SURFACE ? "S" : "C";
+                String spec = "sec:" + task.key().detail() + "," + task.key().sx() + "," + task.key().sz() + "," + stageCode;
+                send(owner, LabRuntime.TASK, lease.token(), spec, new byte[0]);
+                LabRuntime.LOG.info("DLOD_TASK {} {},{} sec={}:{},{} stage={} owner={} mode=dynamic",
+                        lease.token(), task.key().centerChunkX(), task.key().centerChunkZ(),
+                        task.key().detail(), task.key().sx(), task.key().sz(), stageCode, owner.getGameProfile().getName());
+            }
+        }
+    }
+
     void receive(LabRuntime.Wire wire, ServerPlayer player) {
         if (wire.kind() == LabRuntime.READY) {
             if (!LabRuntime.ready.containsKey(player.getUUID()) && LabRuntime.ready.size() >= 8) return;
-            if (!wire.checksum().equals("worker") && !wire.checksum().equals("viewer")) return;
-            LabRuntime.ready.put(player.getUUID(), wire.checksum().equals("worker"));
-            deliveries.computeIfAbsent(player.getUUID(), id -> new DeliveryState(CACHE_ENTRIES));
-            LabRuntime.LOG.info("DLOD_READY {} {}", player.getGameProfile().getName(), wire.checksum()); return;
+            WorkerPlan plan = WorkerPlan.parse(wire.checksum());
+            if (plan == null) return;
+            workerPlans.put(player.getUUID(), plan);
+            boolean isWorker = plan != WorkerPlan.NONE;
+            Boolean previous = LabRuntime.ready.put(player.getUUID(), isWorker);
+            deliveries.computeIfAbsent(player.getUUID(), id -> new SectionDeliveryState(Math.min(262_144, CACHE_ENTRIES * 2), IMPORT_WINDOW));
+            for (var lease : List.copyOf(activeLeases.values())) {
+                if (lease.owner.equals(player.getUUID()) && !plan.accepts(lease.task.step())) {
+                    cancelLease(player.getServer(), lease, false, "opted-out");
+                }
+            }
+            LabRuntime.LOG.info(previous == null ? "DLOD_READY {} {}" : "DLOD_ROLE_UPDATED {} {}",
+                    player.getGameProfile().getName(), wire.checksum());
+            return;
         }
         if (wire.kind() == LabRuntime.ACK) {
             var state = deliveries.get(player.getUUID());
-            if (state != null && state.acknowledge(wire.token(), wire.checksum()))
+            if (state != null && state.acknowledge(wire.token(), wire.checksum())) {
                 LabRuntime.LOG.info("DLOD_CLIENT_ACK {} {}", player.getGameProfile().getName(), wire.checksum());
+            }
             return;
         }
-        if (active == null || !active.token.equals(wire.token()) || !active.owner.equals(player.getUUID())) return;
+        var lease = activeLeases.get(wire.token());
+        if (lease == null || !lease.owner.equals(player.getUUID())) return;
         if (wire.kind() == LabRuntime.FAIL) {
-            LabRuntime.LOG.warn("DLOD_WORKER_REPORTED_FAILURE {},{} {}", active.pos.x(), active.pos.z(), wire.checksum());
-            planner.defer(active.pos, now()); active = null; return;
+            activeLeases.remove(lease.token());
+            activeKeys.remove(lease.task.key());
+            var k = lease.task.key();
+            LabRuntime.LOG.warn("DLOD_WORKER_REPORTED_FAILURE sec={}:{},{} stage={} {}",
+                    k.detail(), k.sx(), k.sz(), lease.task.step() == Protocol.STEP_SURFACE ? "S" : "C", wire.checksum());
+            planner.defer(lease.task, now());
+            return;
         }
-        if (wire.kind() != LabRuntime.RESULT || probe != null) return;
-        var lease = active;
+        if (wire.kind() != LabRuntime.RESULT) return;
+        activeLeases.remove(lease.token());
+        activeKeys.remove(lease.task.key());
         try {
-            if (now() >= lease.deadline || !planner.wanted(lease.pos)) { cancel(player.getServer(), true, "late-or-obsolete-result"); return; }
+            var key = lease.task.key();
+            if (now() >= lease.deadline || !planner.wanted(key, lease.task.step())) {
+                cancelLeaseResult(lease);
+                return;
+            }
             if (!Protocol.digest(wire.data()).equals(wire.checksum())) throw new IllegalArgumentException("checksum");
-            var chunk = Protocol.decode(wire.data());
-            if (chunk.x() != lease.pos.x() || chunk.z() != lease.pos.z() || chunk.minY() != player.getServer().overworld().getMinBuildHeight()
-                    || chunk.height() != player.getServer().overworld().getHeight()) throw new IllegalArgumentException("coordinates/height");
-            var server = player.getServer(); var level = server.overworld(); probe = lease.pos;
-            level.getChunkSource().chunkMap.read(new ChunkPos(chunk.x(), chunk.z())).whenComplete((tag, error) -> server.execute(() -> {
-                if (lease.pos.equals(probe)) probe = null;
-                if (active != lease) return;
-                if (error != null) { planner.defer(lease.pos, now()); active = null; return; }
-                if (now() >= lease.deadline || !planner.wanted(lease.pos)) { cancel(server, true, "late-final-check"); return; }
-                if (RealChunkPolicy.blocksPreliminary(level.hasChunk(chunk.x(), chunk.z()), tag.isPresent(), tag.map(t -> t.getString("Status")).orElse(null))) {
-                    planner.complete(lease.pos); active = null;
-                    LabRuntime.LOG.info("DLOD_REJECT_REAL {},{}", chunk.x(), chunk.z()); return;
+            var section = Protocol.decodeSection(wire.data());
+            if (section.sectionDetail() != key.detail() || section.sx() != key.sx() || section.sz() != key.sz()
+                    || section.quality() != lease.task.step()
+                    || section.minY() != player.getServer().overworld().getMinBuildHeight()
+                    || section.height() != player.getServer().overworld().getHeight()) {
+                throw new IllegalArgumentException("section metadata/step mismatch");
+            }
+            try {
+                store.put(key, wire.data());
+                planner.complete(lease.task);
+                if (section.quality() == Protocol.STEP_SURFACE) {
+                    acceptedSurface++;
+                } else {
+                    acceptedChunks++;
                 }
-                try {
-                    store.put(lease.pos, wire.data()); planner.complete(lease.pos); accepted++;
-                    LabRuntime.LOG.info("DLOD_ACCEPTED {},{} bytes={} mode=dynamic cached={}", chunk.x(), chunk.z(), wire.data().length, store.size());
-                } catch (Exception failure) { planner.defer(lease.pos, now()); LabRuntime.LOG.error("DLOD_COMMIT_FAILED", failure); }
-                active = null;
-            }));
+                accepted++;
+                LabRuntime.LOG.info("DLOD_ACCEPTED {},{} sec={}:{},{} stage={} bytes={} mode=dynamic cached={}",
+                        key.centerChunkX(), key.centerChunkZ(), key.detail(), key.sx(), key.sz(),
+                        section.quality() == Protocol.STEP_SURFACE ? "S" : "C", wire.data().length, store.size());
+            } catch (Exception failure) {
+                planner.defer(lease.task, now());
+                LabRuntime.LOG.error("DLOD_COMMIT_FAILED", failure);
+            }
         } catch (Exception error) {
-            planner.defer(lease.pos, now()); active = null; LabRuntime.LOG.warn("DLOD_REJECTED {}", error.toString());
+            planner.defer(lease.task, now());
+            LabRuntime.LOG.warn("DLOD_REJECTED {}", error.toString());
         }
     }
-    private void cancel(MinecraftServer server, boolean cooldown, String reason) {
-        if (active == null) return;
-        var lease = active; active = null;
-        if (cooldown) planner.defer(lease.pos, now()); else planner.release(lease.pos);
+
+    private void cancelLeaseResult(Lease lease) {
+        planner.defer(lease.task, now());
+        var k = lease.task.key();
+        LabRuntime.LOG.info("DLOD_CANCEL {} sec={}:{},{} reason=late-or-obsolete-result", lease.token(), k.detail(), k.sx(), k.sz());
+    }
+
+    private void cancelLease(MinecraftServer server, Lease lease, boolean cooldown, String reason) {
+        if (activeLeases.remove(lease.token()) == null) return;
+        activeKeys.remove(lease.task.key());
+        if (cooldown) planner.defer(lease.task, now()); else planner.release(lease.task);
         var player = server.getPlayerList().getPlayer(lease.owner);
-        if (player != null) send(player, LabRuntime.CANCEL, lease.token, "", new byte[0]);
-        LabRuntime.LOG.info("DLOD_CANCEL {} {},{} reason={}", lease.token, lease.pos.x(), lease.pos.z(), reason);
+        if (player != null) send(player, LabRuntime.CANCEL, lease.token(), "", new byte[0]);
+        var k = lease.task.key();
+        LabRuntime.LOG.info("DLOD_CANCEL {} sec={}:{},{} reason={}", lease.token(), k.detail(), k.sx(), k.sz(), reason);
     }
-    private boolean inRange(ServerPlayer player, DynamicPlanner.Pos pos) {
+
+    private static boolean inRange(ServerPlayer player, SectionStore.Key key) {
+        if (player.level() != player.getServer().overworld()) return false;
         var center = player.chunkPosition();
-        return player.level() == player.getServer().overworld() && Math.abs((long)pos.x() - center.x) <= RADIUS
-                && Math.abs((long)pos.z() - center.z) <= RADIUS;
+        return SectionPlanner.inRange(new DynamicPlanner.Focus(center.x, center.z), key, RADIUS);
     }
+
+    private List<SectionStore.Key> nearestBatchFor(ServerPlayer player, SectionDeliveryState state, long time, int limit) {
+        if (limit <= 0) return List.of();
+        var center = player.chunkPosition();
+        Comparator<SectionStore.Key> order = Comparator
+                .<SectionStore.Key>comparingInt(k -> state.isUnseen(k) ? 0 : 1)
+                .thenComparingInt(SectionStore.Key::detail)
+                .thenComparingLong(k -> {
+                    long dx = (long) k.centerChunkX() - center.x, dz = (long) k.centerChunkZ() - center.z;
+                    return dx * dx + dz * dz;
+                })
+                .thenComparingInt(SectionStore.Key::sx)
+                .thenComparingInt(SectionStore.Key::sz);
+        var best = new PriorityQueue<SectionStore.Key>(limit + 1, order.reversed());
+        for (var k : store.keys()) {
+            byte step = store.step(k);
+            if (step < 0 || !inRange(player, k) || !state.eligible(k, step, time)) continue;
+            best.offer(k);
+            if (best.size() > limit) best.poll();
+        }
+        if (best.isEmpty()) return List.of();
+        var sorted = new ArrayList<>(best);
+        sorted.sort(order);
+        return sorted;
+    }
+
     private void pump(MinecraftServer server, List<ServerPlayer> players, long time) {
         if (players.isEmpty()) return;
-        // <=2 imports/sec overall, <=1 unacknowledged import per client. Rotate for fairness.
-        for (int count = 0; count < Math.min(2, players.size()); count++) {
-            var player = players.get(Math.floorMod(cursor++, players.size()));
-            var id = player.getUUID(); var state = deliveries.get(id);
-            if (state == null || deliveryChecks.contains(id)) continue;
-            var pending = state.pending();
-            if (pending != null && !inRange(player, pending.pos())) { state.cancelPending(); pending = null; }
-            var retry = state.retry(time);
-            if (state.pending() != null && retry == null) continue;
-            DynamicPlanner.Pos pos;
-            if (retry != null) pos = retry.pos();
-            else {
-                var center = player.chunkPosition();
-                pos = store.positions().stream().filter(p -> inRange(player, p) && state.eligible(p, time))
-                        .min(Comparator.<DynamicPlanner.Pos>comparingLong(p -> {
-                            long dx = (long)p.x() - center.x, dz = (long)p.z() - center.z; return dx*dx + dz*dz;
-                        }).thenComparingInt(DynamicPlanner.Pos::x).thenComparingInt(DynamicPlanner.Pos::z)).orElse(null);
-                if (pos == null) continue;
-            }
-            deliveryChecks.add(id);
-            var level = server.overworld();
-            level.getChunkSource().chunkMap.read(new ChunkPos(pos.x(), pos.z())).whenComplete((tag, error) -> server.execute(() -> {
-                deliveryChecks.remove(id);
-                if (deliveries.get(id) != state || server.getPlayerList().getPlayer(id) != player) return;
-                if (error != null || !inRange(player, pos)) { state.cancelPending(); return; }
-                if (RealChunkPolicy.blocksPreliminary(level.hasChunk(pos.x(), pos.z()), tag.isPresent(), tag.map(t -> t.getString("Status")).orElse(null))) {
-                    state.skip(pos); return;
-                }
+        int total = players.size();
+        int start = Math.floorMod(cursor++, total);
+        for (int count = 0; count < total; count++) {
+            var player = players.get((start + count) % total);
+            var state = deliveries.get(player.getUUID());
+            if (state == null) continue;
+            state.cancelOutOfRange(k -> inRange(player, k));
+            int sent = 0;
+            while (sent < 16) {
+                var retry = state.retry(time);
+                if (retry == null) break;
+                var key = retry.key();
                 try {
-                    byte[] data = store.get(pos);
-                    if (data == null) { state.skip(pos); return; }
-                    var delivery = retry != null ? retry : state.begin(pos, now());
+                    byte[] data = store.get(key);
+                    if (data == null) { state.skip(key); continue; }
+                    send(player, LabRuntime.IMPORT, retry.token(), Protocol.digest(data), data);
+                    sent++;
+                } catch (Exception failure) { state.skip(key); LabRuntime.LOG.error("DLOD_CACHE_DELIVERY_FAILED", failure); }
+            }
+            int remainingSlots = Math.min(16 - sent, IMPORT_WINDOW - state.inFlightCount());
+            if (remainingSlots <= 0 || !state.hasSlot()) continue;
+            for (var key : nearestBatchFor(player, state, time, remainingSlots)) {
+                if (!state.hasSlot()) break;
+                try {
+                    byte[] data = store.get(key);
+                    if (data == null) { state.skip(key); continue; }
+                    byte step = store.step(key);
+                    var delivery = state.begin(key, step, time);
                     send(player, LabRuntime.IMPORT, delivery.token(), Protocol.digest(data), data);
-                } catch (Exception failure) { state.skip(pos); LabRuntime.LOG.error("DLOD_CACHE_DELIVERY_FAILED", failure); }
-            }));
+                } catch (Exception failure) { state.skip(key); LabRuntime.LOG.error("DLOD_CACHE_DELIVERY_FAILED", failure); }
+            }
         }
     }
+
     private static void send(ServerPlayer player, int kind, UUID token, String checksum, byte[] data) {
         PacketDistributor.sendToPlayer(player, LabRuntime.message(kind, token, checksum, data));
     }

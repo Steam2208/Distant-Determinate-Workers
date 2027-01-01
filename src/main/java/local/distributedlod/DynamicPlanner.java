@@ -16,8 +16,8 @@ final class DynamicPlanner {
     private final LinkedHashMap<Pos, Long> deferred = new LinkedHashMap<>();
 
     DynamicPlanner(int radius, int maxPending, int maxRemembered, long retryMillis) {
-        if (radius < 1 || radius > 32 || maxPending < 1 || maxPending > 4096
-                || maxRemembered < maxPending || maxRemembered > 65536
+        if (radius < 1 || radius > 512 || maxPending < 1 || maxPending > 4096
+                || maxRemembered < maxPending || maxRemembered > 1_048_576
                 || retryMillis < 1000 || retryMillis > 300000) throw new IllegalArgumentException("planner limits");
         this.radius = radius; this.maxPending = maxPending;
         this.maxRemembered = maxRemembered; this.retryMillis = retryMillis;
@@ -33,19 +33,40 @@ final class DynamicPlanner {
         completed.removeIf(p -> !wanted(p));
         deferred.keySet().removeIf(p -> !wanted(p));
         reserved.removeIf(p -> !wanted(p));
-        var candidates = new HashSet<Pos>();
-        for (var focus : foci) for (int dx = -radius; dx <= radius; dx++) for (int dz = -radius; dz <= radius; dz++) {
-            long x = (long)focus.x + dx, z = (long)focus.z + dz;
-            if (Math.abs(x) > LIMIT || Math.abs(z) > LIMIT) continue;
-            var p = new Pos((int)x, (int)z);
-            if (!completed.contains(p) && !reserved.contains(p) && deferred.getOrDefault(p, Long.MIN_VALUE) <= now)
-                candidates.add(p);
-        }
-        var sorted = new ArrayList<>(candidates);
-        sorted.sort(Comparator.comparingLong(this::distance).thenComparingInt(Pos::x).thenComparingInt(Pos::z));
         pending.clear();
-        for (int i = 0; i < Math.min(maxPending, sorted.size()); i++) pending.add(sorted.get(i));
+        if (foci.isEmpty()) { trim(); return; }
+        Comparator<Pos> order = Comparator.comparingLong(this::distance).thenComparingInt(Pos::x).thenComparingInt(Pos::z);
+        var top = new PriorityQueue<Pos>(maxPending + 1, order.reversed());
+        var seen = new HashSet<Pos>();
+        for (int r = 0; r <= radius; r++) {
+            if (top.size() >= maxPending && (long) r * r > distance(top.peek())) break;
+            for (var focus : foci) {
+                if (r == 0) {
+                    offerRingPos(focus.x, focus.z, now, top, seen);
+                } else {
+                    for (int dx = -r; dx <= r; dx++) {
+                        offerRingPos((long) focus.x + dx, (long) focus.z - r, now, top, seen);
+                        offerRingPos((long) focus.x + dx, (long) focus.z + r, now, top, seen);
+                    }
+                    for (int dz = -r + 1; dz <= r - 1; dz++) {
+                        offerRingPos((long) focus.x - r, (long) focus.z + dz, now, top, seen);
+                        offerRingPos((long) focus.x + r, (long) focus.z + dz, now, top, seen);
+                    }
+                }
+            }
+        }
+        var sorted = new ArrayList<>(top);
+        sorted.sort(order);
+        pending.addAll(sorted);
         trim();
+    }
+    private void offerRingPos(long lx, long lz, long now, PriorityQueue<Pos> top, Set<Pos> seen) {
+        if (Math.abs(lx) > LIMIT || Math.abs(lz) > LIMIT) return;
+        var p = new Pos((int) lx, (int) lz);
+        if (!seen.add(p) || completed.contains(p) || reserved.contains(p)
+                || deferred.getOrDefault(p, Long.MIN_VALUE) > now) return;
+        top.offer(p);
+        if (top.size() > maxPending) top.poll();
     }
     private long distance(Pos p) {
         long distance = Long.MAX_VALUE;
@@ -55,6 +76,19 @@ final class DynamicPlanner {
         }
         return distance;
     }
+    Pos peek(long now) {
+        if (reserved.size() >= maxPending) return null;
+        while (!pending.isEmpty()) {
+            var p = pending.peekFirst();
+            if (!wanted(p) || completed.contains(p) || reserved.contains(p) || deferred.getOrDefault(p, Long.MIN_VALUE) > now) {
+                pending.removeFirst();
+                continue;
+            }
+            return p;
+        }
+        return null;
+    }
+    long nearestDistanceSq(Pos p) { return distance(p); }
     Pos next(long now) {
         if (reserved.size() >= maxPending) return null;
         while (!pending.isEmpty()) {

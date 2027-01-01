@@ -18,13 +18,14 @@ def main():
         ready = run / 'ready.json'
         if ready.is_file():
             result = json.loads(ready.read_text(encoding='utf-8'))
-            for role in ('viewer', 'contributor'):
+            client_roles = [r for r in result['state']['directories'] if r == 'contributor' or r.startswith('viewer')]
+            for role in client_roles:
                 directory = Path(result['state']['directories'][role])
                 with (directory / 'dlod-control.txt').open('x', encoding='utf-8') as control:
                     control.write('screenshot')
             while time.monotonic() < deadline:
                 screenshots = {role: list((Path(result['state']['directories'][role]) / 'screenshots').glob('*.png'))
-                               for role in ('viewer', 'contributor')}
+                               for role in client_roles}
                 if all(screenshots.values()):
                     print('INTERACTIVE_VERIFIED ' + json.dumps({'accepted': result['accepted'],
                         'imports': result['client_imports'], 'acks': result['acks'],
