@@ -70,6 +70,9 @@ final class ClientHooks {
         if (mailbox == null) {
             if (LabRuntime.mode.isLab()) return "viewer";
             if (!DlodConfig.clientAllowsContribution() || localGenerator == null) return "viewer";
+            var plan = com.seibel.distanthorizons.core.config.Config.Common.WorldGenerator.generatorPlan.get();
+            return plan == com.seibel.distanthorizons.api.enums.worldGeneration.EDhApiGeneratorPlan.DISABLED
+                    ? "viewer" : "worker:surface";
         }
         var plan = com.seibel.distanthorizons.core.config.Config.Common.WorldGenerator.generatorPlan.get();
         return switch (plan) {

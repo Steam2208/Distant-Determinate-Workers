@@ -169,21 +169,25 @@ final class ClientLocalGenerator {
         return generateDetailed(sx, sz, profile, cancelled);
     }
 
+    static int refineSolidTop(int lo, int hi, java.util.function.IntPredicate isSolid) {
+        while (lo < hi) {
+            int mid = lo + ((hi - lo + 1) >> 1);
+            if (isSolid.test(mid)) lo = mid;
+            else hi = mid - 1;
+        }
+        return lo + 1;
+    }
+
     private int sampleSurfaceHeight(int x, int z) {
         if (threadSurfaceDensity == null) {
             return generator.getBaseHeight(x, z, Heightmap.Types.OCEAN_FLOOR_WG, heightAccessor, randomState);
         }
         DensityFunction density = threadSurfaceDensity.get();
         int topStart = Math.min(minY + height - 1, dimension.equals("minecraft:the_nether") ? 120 : 256);
-        for (int y = topStart; y >= minY; y -= 8) {
+        for (int y = topStart; y >= minY; y -= 4) {
             if (density.compute(new DensityFunction.SinglePointContext(x, y, z)) > 0.0) {
-                int lo = y, hi = Math.min(topStart, y + 7);
-                while (lo < hi) {
-                    int mid = (lo + hi + 1) >>> 1;
-                    if (density.compute(new DensityFunction.SinglePointContext(x, mid, z)) > 0.0) lo = mid;
-                    else hi = mid - 1;
-                }
-                return lo + 1;
+                int hi = Math.min(topStart, y + 3);
+                return refineSolidTop(y, hi, testY -> density.compute(new DensityFunction.SinglePointContext(x, testY, z)) > 0.0);
             }
         }
         return minY + 1;

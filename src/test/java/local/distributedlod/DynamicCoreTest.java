@@ -203,6 +203,9 @@ public final class DynamicCoreTest {
         var endDelivery=new SectionDeliveryState(16,4);
         var ep=endDelivery.begin(endKey,Protocol.STEP_SURFACE,0);
         check(endDelivery.acknowledge(ep.token(),"imported-sec:minecraft:the_end,7,2,-3"),"dimension-qualified ACK accepted");
+        check(ClientLocalGenerator.refineSolidTop(-64,-61,y->y<=-62)==-61,"negative-Y binary search terminates above solid");
+        check(ClientLocalGenerator.refineSolidTop(-16,-13,y->y<=-16)==-15,"negative boundary binary search terminates cleanly");
+        check(ClientLocalGenerator.refineSolidTop(60,63,y->y<=62)==63,"positive binary search terminates above solid");
     }
     public static void main(String[] args) throws Exception {
         plannerTests();policyTests();deliveryTests();storeTests();sectionTests();
