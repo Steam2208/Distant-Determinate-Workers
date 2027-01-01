@@ -12,6 +12,8 @@ final class SectionPlanner {
     private final int maxPending;
     private final long retryMillis;
     private List<DynamicPlanner.Focus> foci = List.of();
+    private Set<SectionStore.Key> zoomKeys = Set.of();
+    private List<SectionStore.Key> zoomOrder = List.of();
     private final ArrayDeque<Task> pending = new ArrayDeque<>();
     private final Set<Task> reserved = new HashSet<>();
     private final LinkedHashMap<Task, Long> deferred = new LinkedHashMap<>();
@@ -48,6 +50,7 @@ final class SectionPlanner {
 
     boolean wanted(SectionStore.Key key, byte step) {
         if (!dimension.equals(key.dimension()) || !Protocol.validSection(key.detail(), key.sx(), key.sz())) return false;
+        if (step == Protocol.STEP_SURFACE && zoomKeys.contains(key)) return true;
         for (var band : bands) {
             if (band.detail != key.detail() || band.step != step) continue;
             for (var f : foci) if (inRange(f, key, band.chunkRadius)) return true;
@@ -56,16 +59,32 @@ final class SectionPlanner {
     }
 
     void refresh(Collection<DynamicPlanner.Focus> players, SectionStore store, Set<DynamicPlanner.Pos> modifiedChunks, long now) {
+        refresh(players, List.of(), store, modifiedChunks, now);
+    }
+
+    void refresh(Collection<DynamicPlanner.Focus> players, Collection<DynamicPlanner.Focus> zoomTargets,
+            SectionStore store, Set<DynamicPlanner.Pos> modifiedChunks, long now) {
         var next = new ArrayList<DynamicPlanner.Focus>();
         for (var f : players) {
             if (next.size() == 8) break;
             if (DynamicPlanner.valid(f.x(), f.z()) && !next.contains(f)) next.add(f);
         }
         foci = List.copyOf(next);
+        zoomOrder = buildZoomKeys(zoomTargets);
+        zoomKeys = zoomOrder.isEmpty() ? Set.of() : Set.copyOf(zoomOrder);
         deferred.keySet().removeIf(t -> !wanted(t.key, t.step));
         reserved.removeIf(t -> !wanted(t.key, t.step));
         pending.clear();
         if (foci.isEmpty()) return;
+
+        for (var k : zoomOrder) {
+            if (pending.size() >= maxPending) break;
+            if (store.step(k) >= Protocol.STEP_SURFACE) continue;
+            var t = new Task(k, Protocol.STEP_SURFACE);
+            if (!reserved.contains(t) && deferred.getOrDefault(t, Long.MIN_VALUE) <= now) {
+                pending.add(t);
+            }
+        }
 
         for (var band : bands) {
             if (pending.size() >= maxPending) break;
@@ -94,6 +113,31 @@ final class SectionPlanner {
                 if (pending.size() >= maxPending) break;
             }
         }
+    }
+
+    private List<SectionStore.Key> buildZoomKeys(Collection<DynamicPlanner.Focus> zoomTargets) {
+        if (zoomTargets == null || zoomTargets.isEmpty()) return List.of();
+        var out = new LinkedHashSet<SectionStore.Key>();
+        for (var zf : zoomTargets) {
+            if (!DynamicPlanner.valid(zf.x(), zf.z())) continue;
+            boolean nearPlayer = foci.isEmpty();
+            for (var pf : foci) {
+                if (Math.abs((long) zf.x() - pf.x()) <= 512 && Math.abs((long) zf.z() - pf.z()) <= 512) {
+                    nearPlayer = true;
+                    break;
+                }
+            }
+            if (!nearPlayer) continue;
+            for (byte detail = 9; detail >= 7; detail--) {
+                int parentShift = (detail + 1) - 4;
+                int psx = Math.floorDiv(zf.x(), 1 << parentShift), psz = Math.floorDiv(zf.z(), 1 << parentShift);
+                for (int dx = 0; dx < 2; dx++) for (int dz = 0; dz < 2; dz++) {
+                    var k = new SectionStore.Key(dimension, detail, psx * 2 + dx, psz * 2 + dz);
+                    if (Protocol.validSection(k.detail(), k.sx(), k.sz())) out.add(k);
+                }
+            }
+        }
+        return out.isEmpty() ? List.of() : List.copyOf(out);
     }
 
     private static boolean hasModifiedChunk(SectionStore.Key key, Set<DynamicPlanner.Pos> modifiedChunks) {

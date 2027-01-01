@@ -3,6 +3,8 @@ package local.distributedlod;
 import com.seibel.distanthorizons.common.wrappers.block.BlockStateWrapper_neoforge;
 import com.seibel.distanthorizons.common.wrappers.world.ClientLevelWrapper_neoforge;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.Holder;
 import net.minecraft.core.QuartPos;
 import net.minecraft.core.Registry;
@@ -11,20 +13,38 @@ import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.NbtOps;
 import net.minecraft.resources.RegistryDataLoader;
 import net.minecraft.resources.RegistryOps;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.packs.resources.ResourceProvider;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.util.KeyDispatchDataCodec;
+import net.minecraft.util.RandomSource;
+import net.minecraft.world.DifficultyInstance;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.flag.FeatureFlagSet;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.ColorResolver;
 import net.minecraft.world.level.LevelHeightAccessor;
 import net.minecraft.world.level.NoiseColumn;
 import net.minecraft.world.level.StructureManager;
+import net.minecraft.world.level.WorldGenLevel;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.level.biome.Climate;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.border.WorldBorder;
+import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.ChunkGenerator;
+import net.minecraft.world.level.chunk.ChunkSource;
 import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.chunk.UpgradeData;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
+import net.minecraft.world.level.dimension.DimensionType;
+import net.minecraft.world.level.entity.EntityTypeTest;
+import net.minecraft.world.level.gameevent.GameEvent;
 import net.minecraft.world.level.levelgen.DensityFunction;
 import net.minecraft.world.level.levelgen.DensityFunctions;
 import net.minecraft.world.level.levelgen.Heightmap;
@@ -34,6 +54,15 @@ import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.WorldGenerationContext;
 import net.minecraft.world.level.levelgen.WorldOptions;
 import net.minecraft.world.level.levelgen.blending.Blender;
+import net.minecraft.world.level.lighting.LevelLightEngine;
+import net.minecraft.world.level.material.Fluid;
+import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.level.storage.LevelData;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.VoxelShape;
+import net.minecraft.world.ticks.BlackholeTickAccess;
+import net.minecraft.world.ticks.LevelTickAccess;
 import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -42,6 +71,8 @@ import java.util.function.BooleanSupplier;
 /** In-process deterministic LOD generator running directly on the client from server-synced worldgen state. */
 final class ClientLocalGenerator {
     private final String dimension;
+    private final ClientLevel level;
+    private final long seed;
     private final int minY;
     private final int height;
     private final int seaLevel;
@@ -49,6 +80,7 @@ final class ClientLocalGenerator {
     private final ChunkGenerator generator;
     private final RandomState randomState;
     private final LevelHeightAccessor heightAccessor;
+    private final RegistryAccess registryAccess;
     private final Registry<Biome> biomeRegistry;
     private final BiomeManager biomeManager;
     private final StructureManager noopStructures;
@@ -58,9 +90,11 @@ final class ClientLocalGenerator {
     private final ThreadLocal<DensityFunction> threadSurfaceDensity;
     private final ThreadLocal<Climate.Sampler> threadSampler;
 
-    private ClientLocalGenerator(ClientLevel level, WorldGenBundle.Payload payload, ChunkGenerator generator,
-            RandomState randomState) {
+    private ClientLocalGenerator(ClientLevel level, RegistryAccess registryAccess, WorldGenBundle.Payload payload,
+            ChunkGenerator generator, RandomState randomState) {
+        this.level = level;
         this.dimension = payload.dimension();
+        this.seed = payload.seed();
         this.minY = payload.minY();
         this.height = payload.height();
         this.seaLevel = payload.seaLevel();
@@ -68,7 +102,8 @@ final class ClientLocalGenerator {
         this.generator = generator;
         this.randomState = randomState;
         this.heightAccessor = LevelHeightAccessor.create(minY, height);
-        this.biomeRegistry = level.registryAccess().registryOrThrow(Registries.BIOME);
+        this.registryAccess = registryAccess;
+        this.biomeRegistry = registryAccess.registryOrThrow(Registries.BIOME);
         this.biomeManager = new BiomeManager((x, y, z) -> generator.getBiomeSource().getNoiseBiome(x, y, z, randomState.sampler()),
                 BiomeManager.obfuscateSeed(payload.seed()));
         this.noopStructures = new StructureManager(null, new WorldOptions(payload.seed(), false, false), null) {
@@ -166,7 +201,7 @@ final class ClientLocalGenerator {
             RandomState random = RandomState.create(noiseSettings, noiseLookup, payload.seed());
             LabRuntime.LOG.info("DLOD_LOCAL_GENERATOR_READY dim={} generator={} seaLevel={}",
                     payload.dimension(), chunkGen.getClass().getSimpleName(), payload.seaLevel());
-            return new ClientLocalGenerator(level, payload, chunkGen, random);
+            return new ClientLocalGenerator(level, combined, payload, chunkGen, random);
         } catch (Throwable error) {
             LabRuntime.LOG.warn("DLOD_LOCAL_GENERATOR_UNAVAILABLE fallback=viewer", error);
             return null;
@@ -269,14 +304,29 @@ final class ClientLocalGenerator {
         }
         var columns = new ArrayList<List<Protocol.Run>>(Collections.nCopies(4096, List.of()));
         int baseCx = sx * 4, baseCz = sz * 4;
-        for (int ox = 0; ox < 4; ox++) for (int oz = 0; oz < 4; oz++) {
+        var grid = new ProtoChunk[6][6];
+        var heightTypes = EnumSet.of(
+                Heightmap.Types.MOTION_BLOCKING, Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,
+                Heightmap.Types.OCEAN_FLOOR, Heightmap.Types.WORLD_SURFACE);
+        for (int gx = 0; gx < 6; gx++) for (int gz = 0; gz < 6; gz++) {
             if (cancelled.getAsBoolean()) return null;
-            var pos = new ChunkPos(baseCx + ox, baseCz + oz);
+            var pos = new ChunkPos(baseCx - 1 + gx, baseCz - 1 + gz);
             var proto = new ProtoChunk(pos, UpgradeData.EMPTY, heightAccessor, biomeRegistry, null);
             nbcg.createBiomes(randomState, Blender.empty(), noopStructures, proto).join();
             nbcg.fillFromNoise(Blender.empty(), randomState, noopStructures, proto).join();
             nbcg.buildSurface(proto, worldGenCtx, randomState, noopStructures, biomeManager, biomeRegistry, Blender.empty());
+            Heightmap.primeHeightmaps(proto, heightTypes);
+            grid[gx][gz] = proto;
+        }
+        var wgLevel = new LocalWorldGenLevel(level, registryAccess, seed, seaLevel, minY, height,
+                biomeManager, nbcg, threadSampler.get(), baseCx, baseCz, grid);
+        for (int ox = 0; ox < 4; ox++) for (int oz = 0; oz < 4; oz++) {
             if (cancelled.getAsBoolean()) return null;
+            nbcg.applyBiomeDecoration(wgLevel, grid[ox + 1][oz + 1], noopStructures);
+        }
+        for (int ox = 0; ox < 4; ox++) for (int oz = 0; oz < 4; oz++) {
+            if (cancelled.getAsBoolean()) return null;
+            var proto = grid[ox + 1][oz + 1];
             int colBaseX = ox * 16, colBaseZ = oz * 16;
             for (int lx = 0; lx < 16; lx++) for (int lz = 0; lz < 16; lz++) {
                 columns.set((colBaseX + lx) * 64 + (colBaseZ + lz), extractProtoColumn(proto, lx, lz));
@@ -322,7 +372,7 @@ final class ClientLocalGenerator {
                     .unwrapKey().map(k -> k.location().toString()).orElse("minecraft:plains");
             int light = sky;
             if (!state.isAir()) {
-                sky = state.is(Blocks.WATER) ? Math.max(0, sky - 2) : 0;
+                sky = (state.is(Blocks.WATER) || state.is(BlockTags.LEAVES)) ? Math.max(0, sky - 2) : 0;
             }
             int bLight = state.getLightEmission();
             if (curBlock != null && curBlock.equals(blockId) && curBiome.equals(biomeId) && curSky == light && curBlockLight == bLight) {
@@ -379,5 +429,121 @@ final class ClientLocalGenerator {
         if (biomeId.contains("mushroom")) return "minecraft:mycelium";
         if (topAbsY > 135) return "minecraft:stone";
         return "minecraft:grass_block";
+    }
+
+    /** Minimal WorldGenLevel backed by an in-memory 6x6 ProtoChunk grid for client feature/tree placement. */
+    private static final class LocalWorldGenLevel implements WorldGenLevel {
+        private final ClientLevel metaLevel;
+        private final RegistryAccess registryAccess;
+        private final long seed;
+        private final int seaLevel;
+        private final int minY;
+        private final int height;
+        private final BiomeManager biomeManager;
+        private final NoiseBasedChunkGenerator generator;
+        private final Climate.Sampler sampler;
+        private final int baseCx;
+        private final int baseCz;
+        private final ProtoChunk[][] grid;
+
+        LocalWorldGenLevel(ClientLevel metaLevel, RegistryAccess registryAccess, long seed, int seaLevel,
+                int minY, int height, BiomeManager biomeManager, NoiseBasedChunkGenerator generator,
+                Climate.Sampler sampler, int baseCx, int baseCz, ProtoChunk[][] grid) {
+            this.metaLevel = metaLevel;
+            this.registryAccess = registryAccess;
+            this.seed = seed;
+            this.seaLevel = seaLevel;
+            this.minY = minY;
+            this.height = height;
+            this.biomeManager = biomeManager;
+            this.generator = generator;
+            this.sampler = sampler;
+            this.baseCx = baseCx;
+            this.baseCz = baseCz;
+            this.grid = grid;
+        }
+
+        private ProtoChunk findChunk(int cx, int cz) {
+            int gx = cx - baseCx + 1, gz = cz - baseCz + 1;
+            return (gx >= 0 && gx < 6 && gz >= 0 && gz < 6) ? grid[gx][gz] : null;
+        }
+
+        @Override public long getSeed() { return seed; }
+        @Override public net.minecraft.server.level.ServerLevel getLevel() { return null; }
+        @Override public RegistryAccess registryAccess() { return registryAccess; }
+        @Override public DimensionType dimensionType() { return metaLevel.dimensionType(); }
+        @Override public FeatureFlagSet enabledFeatures() { return metaLevel.enabledFeatures(); }
+        @Override public LevelData getLevelData() { return metaLevel.getLevelData(); }
+        @Override public DifficultyInstance getCurrentDifficultyAt(BlockPos pos) { return metaLevel.getCurrentDifficultyAt(pos); }
+        @Override public MinecraftServer getServer() { return null; }
+        @Override public ChunkSource getChunkSource() { return null; }
+        @Override public RandomSource getRandom() { return RandomSource.createThreadSafe(); }
+        @Override public long nextSubTickCount() { return 0L; }
+        @Override public long dayTime() { return metaLevel.dayTime(); }
+        @Override public int getSkyDarken() { return 0; }
+        @Override public int getSeaLevel() { return seaLevel; }
+        @Override public int getMinBuildHeight() { return minY; }
+        @Override public int getHeight() { return height; }
+        @Override public boolean isClientSide() { return false; }
+        @Override public BiomeManager getBiomeManager() { return biomeManager; }
+
+        @Override public Holder<Biome> getUncachedNoiseBiome(int qx, int qy, int qz) {
+            return generator.getBiomeSource().getNoiseBiome(qx, qy, qz, sampler);
+        }
+
+        @Override public boolean ensureCanWrite(BlockPos pos) {
+            return findChunk(Math.floorDiv(pos.getX(), 16), Math.floorDiv(pos.getZ(), 16)) != null;
+        }
+
+        @Override public ChunkAccess getChunk(int cx, int cz, ChunkStatus status, boolean load) { return findChunk(cx, cz); }
+        @Override public boolean hasChunk(int cx, int cz) { return findChunk(cx, cz) != null; }
+        @Override public net.minecraft.world.level.BlockGetter getChunkForCollisions(int cx, int cz) { return findChunk(cx, cz); }
+
+        @Override public BlockState getBlockState(BlockPos pos) {
+            if (isOutsideBuildHeight(pos)) return Blocks.VOID_AIR.defaultBlockState();
+            ProtoChunk c = findChunk(Math.floorDiv(pos.getX(), 16), Math.floorDiv(pos.getZ(), 16));
+            return c != null ? c.getBlockState(pos) : Blocks.AIR.defaultBlockState();
+        }
+
+        @Override public FluidState getFluidState(BlockPos pos) { return getBlockState(pos).getFluidState(); }
+        @Override public BlockEntity getBlockEntity(BlockPos pos) { return null; }
+        @Override public <T extends BlockEntity> Optional<T> getBlockEntity(BlockPos pos, net.minecraft.world.level.block.entity.BlockEntityType<T> type) { return Optional.empty(); }
+
+        @Override public boolean setBlock(BlockPos pos, BlockState state, int flags, int recursionLeft) {
+            if (isOutsideBuildHeight(pos)) return false;
+            ProtoChunk c = findChunk(Math.floorDiv(pos.getX(), 16), Math.floorDiv(pos.getZ(), 16));
+            if (c == null) return false;
+            c.setBlockState(pos, state, false);
+            return true;
+        }
+
+        @Override public boolean removeBlock(BlockPos pos, boolean isMoving) { return setBlock(pos, Blocks.AIR.defaultBlockState(), 3, 512); }
+        @Override public boolean destroyBlock(BlockPos pos, boolean dropBlock, Entity entity, int recursionLeft) { return removeBlock(pos, false); }
+        @Override public int getHeight(Heightmap.Types type, int x, int z) {
+            ProtoChunk c = findChunk(Math.floorDiv(x, 16), Math.floorDiv(z, 16));
+            return c != null ? c.getHeight(type, x & 15, z & 15) + 1 : seaLevel;
+        }
+
+        @Override public BlockPos getHeightmapPos(Heightmap.Types type, BlockPos pos) {
+            return new BlockPos(pos.getX(), getHeight(type, pos.getX(), pos.getZ()), pos.getZ());
+        }
+
+        @Override public boolean isStateAtPosition(BlockPos pos, java.util.function.Predicate<BlockState> pred) { return pred.test(getBlockState(pos)); }
+        @Override public boolean isFluidAtPosition(BlockPos pos, java.util.function.Predicate<FluidState> pred) { return pred.test(getFluidState(pos)); }
+        @Override public LevelTickAccess<Block> getBlockTicks() { return BlackholeTickAccess.emptyLevelList(); }
+        @Override public LevelTickAccess<Fluid> getFluidTicks() { return BlackholeTickAccess.emptyLevelList(); }
+        @Override public WorldBorder getWorldBorder() { return metaLevel.getWorldBorder(); }
+        @Override public LevelLightEngine getLightEngine() { return metaLevel.getLightEngine(); }
+        @Override public float getShade(Direction dir, boolean shade) { return metaLevel.getShade(dir, shade); }
+        @Override public int getBlockTint(BlockPos pos, ColorResolver resolver) { return metaLevel.getBlockTint(pos, resolver); }
+        @Override public List<Entity> getEntities(Entity except, AABB box, java.util.function.Predicate<? super Entity> pred) { return List.of(); }
+        @Override public <T extends Entity> List<T> getEntities(EntityTypeTest<Entity, T> test, AABB box, java.util.function.Predicate<? super T> pred) { return List.of(); }
+        @Override public List<? extends Player> players() { return List.of(); }
+        @Override public List<VoxelShape> getEntityCollisions(Entity entity, AABB box) { return List.of(); }
+        @Override public boolean addFreshEntity(Entity entity) { return false; }
+        @Override public void playSound(Player player, BlockPos pos, net.minecraft.sounds.SoundEvent sound, net.minecraft.sounds.SoundSource cat, float vol, float pitch) {}
+        @Override public void addParticle(net.minecraft.core.particles.ParticleOptions p, double x, double y, double z, double xd, double yd, double zd) {}
+        @Override public void levelEvent(Player player, int id, BlockPos pos, int data) {}
+        @Override public void gameEvent(Holder<GameEvent> event, Vec3 pos, GameEvent.Context ctx) {}
     }
 }

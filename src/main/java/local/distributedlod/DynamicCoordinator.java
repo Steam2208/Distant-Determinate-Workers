@@ -42,6 +42,7 @@ final class DynamicCoordinator {
     }
 
     private record Lease(UUID token, UUID owner, SectionPlanner.Task task, long deadline) {}
+    private record ZoomTarget(DynamicPlanner.Focus focus, long expiresAt) {}
 
     private final class DimState {
         final String dimension;
@@ -52,12 +53,14 @@ final class DynamicCoordinator {
         final Path modifiedFile;
         final LinkedHashSet<DynamicPlanner.Pos> modifiedChunks = new LinkedHashSet<>();
         final Map<UUID, WorkerPlan> workerPlans = new HashMap<>();
+        final Map<UUID, ZoomTarget> zoomTargets = new HashMap<>();
         final Map<UUID, SectionDeliveryState> deliveries = new HashMap<>();
         final Map<UUID, Lease> activeLeases = new LinkedHashMap<>();
         final Set<SectionStore.Key> activeKeys = new HashSet<>();
         final LinkedHashSet<SectionStore.Key> dirtyRealSections = new LinkedHashSet<>();
         final Set<SectionStore.Key> bakingRealSections = new HashSet<>();
         List<DynamicPlanner.Focus> lastFoci = List.of();
+        List<DynamicPlanner.Focus> lastZoomFoci = List.of();
         int cycles, cursor, workerCursor, accepted, acceptedSurface, acceptedChunks;
 
         DimState(String dimension, String profile, byte[] manifestBytes) {
@@ -163,6 +166,7 @@ final class DynamicCoordinator {
 
     private void removePlayerFromDim(MinecraftServer server, DimState dim, UUID playerId, String reason) {
         dim.workerPlans.remove(playerId);
+        dim.zoomTargets.remove(playerId);
         dim.deliveries.remove(playerId);
         for (var lease : List.copyOf(dim.activeLeases.values())) {
             if (lease.owner.equals(playerId)) cancelLease(server, dim, lease, false, reason);
@@ -216,9 +220,12 @@ final class DynamicCoordinator {
                         && dim.dimension.equals(playerDims.get(p.getUUID())))
                 .toList();
         var foci = players.stream().map(p -> new DynamicPlanner.Focus(p.chunkPosition().x, p.chunkPosition().z)).toList();
-        if (!foci.equals(dim.lastFoci) || dim.cycles % 10 == 1) {
-            dim.planner.refresh(foci, dim.store, dim.modifiedChunks, time);
+        dim.zoomTargets.values().removeIf(z -> z.expiresAt <= time);
+        var zoomFoci = dim.zoomTargets.values().stream().map(ZoomTarget::focus).distinct().toList();
+        if (!foci.equals(dim.lastFoci) || !zoomFoci.equals(dim.lastZoomFoci) || dim.cycles % 10 == 1) {
+            dim.planner.refresh(foci, zoomFoci, dim.store, dim.modifiedChunks, time);
             dim.lastFoci = foci;
+            dim.lastZoomFoci = zoomFoci;
         }
         for (var lease : List.copyOf(dim.activeLeases.values())) {
             if (!dim.planner.wanted(lease.task.key(), lease.task.step())
@@ -374,6 +381,23 @@ final class DynamicCoordinator {
             if (state != null && state.acknowledge(wire.token(), wire.checksum())) {
                 LabRuntime.LOG.info("DLOD_CLIENT_ACK {} {}", player.getGameProfile().getName(), wire.checksum());
             }
+            return;
+        }
+        if (wire.kind() == LabRuntime.ZOOM) {
+            if ("clear".equals(wire.checksum())) {
+                dim.zoomTargets.remove(player.getUUID());
+                return;
+            }
+            String[] parts = wire.checksum().split(",");
+            if (parts.length != 2) return;
+            try {
+                int cx = Integer.parseInt(parts[0]), cz = Integer.parseInt(parts[1]);
+                var pc = player.chunkPosition();
+                if (DynamicPlanner.valid(cx, cz)
+                        && Math.abs((long) cx - pc.x) <= radius && Math.abs((long) cz - pc.z) <= radius) {
+                    dim.zoomTargets.put(player.getUUID(), new ZoomTarget(new DynamicPlanner.Focus(cx, cz), now() + 4000));
+                }
+            } catch (NumberFormatException ignored) {}
             return;
         }
         var lease = dim.activeLeases.get(wire.token());

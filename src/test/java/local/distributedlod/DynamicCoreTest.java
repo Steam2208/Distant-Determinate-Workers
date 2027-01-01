@@ -184,6 +184,13 @@ public final class DynamicCoreTest {
         check(featOnly!=null&&featOnly.key().detail()==(byte)6&&featOnly.step()==Protocol.STEP_FEATURES,"filtered next yields features detail 6");
         check(!featOnly.key().equals(key),"already cached section skipped");
 
+        planner.refresh(List.of(new DynamicPlanner.Focus(0,0)),List.of(new DynamicPlanner.Focus(400,400)),reopened,Set.of(),1);
+        check(planner.wanted(new SectionStore.Key((byte)7,50,50),Protocol.STEP_SURFACE),"zoom target adds detail 7 quartile");
+        check(planner.wanted(new SectionStore.Key((byte)8,25,25),Protocol.STEP_SURFACE),"zoom target adds detail 8 quartile");
+        check(planner.wanted(new SectionStore.Key((byte)9,12,12),Protocol.STEP_SURFACE),"zoom target adds detail 9 quartile");
+        var zoomFirst=planner.next(t->true,1);
+        check(zoomFirst!=null&&zoomFirst.key().detail()==(byte)9&&zoomFirst.key().sx()==12,"zoom target prioritized at front");
+
         var secDelivery=new SectionDeliveryState(16,4);
         var coarse=new SectionStore.Key((byte)10,0,0);
         check(secDelivery.isUnseen(coarse),"unseen section reported");

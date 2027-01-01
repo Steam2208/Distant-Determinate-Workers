@@ -31,7 +31,7 @@ final class LabRuntime {
     static final Logger LOG = LogUtils.getLogger();
     static LabMode mode;
     static String ROLE;
-    static final int HELLO = 0, READY = 1, TASK = 2, RESULT = 3, IMPORT = 4, ACK = 5, CANCEL = 6, FAIL = 7;
+    static final int HELLO = 0, READY = 1, TASK = 2, RESULT = 3, IMPORT = 4, ACK = 5, CANCEL = 6, FAIL = 7, ZOOM = 8;
     static DynamicCoordinator dynamic;
     static final Map<UUID, Boolean> ready = new HashMap<>();
     static final Map<String, byte[]> cache = new LinkedHashMap<>();

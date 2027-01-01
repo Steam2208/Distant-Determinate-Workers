@@ -57,6 +57,9 @@ final class ClientHooks {
     static volatile String activeDimension = Protocol.DEFAULT_DIMENSION;
     static volatile ClientLocalGenerator localGenerator;
     static volatile byte[] pendingHelloData;
+    private static boolean lastZoomActive;
+    private static int lastZoomCx, lastZoomCz;
+    private static long lastZoomSentMs;
 
     static void register() {
         NeoForge.EVENT_BUS.addListener(ClientHooks::tick);
@@ -70,9 +73,6 @@ final class ClientHooks {
         if (mailbox == null) {
             if (LabRuntime.mode.isLab()) return "viewer";
             if (!DlodConfig.clientAllowsContribution() || localGenerator == null) return "viewer";
-            var plan = com.seibel.distanthorizons.core.config.Config.Common.WorldGenerator.generatorPlan.get();
-            return plan == com.seibel.distanthorizons.api.enums.worldGeneration.EDhApiGeneratorPlan.DISABLED
-                    ? "viewer" : "worker:surface";
         }
         var plan = com.seibel.distanthorizons.core.config.Config.Common.WorldGenerator.generatorPlan.get();
         return switch (plan) {
@@ -98,6 +98,7 @@ final class ClientHooks {
                 cancelledTokens.clear();
                 localGenerator = null;
                 pendingHelloData = (!LabRuntime.mode.isLab() && mailbox == null) ? p.data() : null;
+                lastZoomActive = false;
                 synchronized (imports) {
                     imports.clear();
                     imported.clear();
@@ -352,6 +353,7 @@ final class ClientHooks {
             lastReportedRole = null;
             localGenerator = null;
             pendingHelloData = null;
+            lastZoomActive = false;
             synchronized (imports) {
                 if (!tasks.isEmpty() || !imports.isEmpty() || !activeSections.isEmpty()) session++;
                 imports.clear();
@@ -383,8 +385,36 @@ final class ClientHooks {
                 }
             }
         }
+        syncZoomFocus(mc);
         drainNextImport(mc);
         if (worker && mailbox != null) pollMailbox(mc);
+    }
+
+    private static void syncZoomFocus(Minecraft mc) {
+        if (!dynamic || mc.player == null || mc.level == null || mc.getConnection() == null) return;
+        var zoom = com.seibel.distanthorizons.core.render.CameraZoom.INSTANCE;
+        long now = System.currentTimeMillis();
+        if (zoom.magnification > 1.25 && zoom.hasCrosshairTarget) {
+            int cx = Math.floorDiv((int) Math.floor(zoom.crosshairTargetBlockPosX), 16);
+            int cz = Math.floorDiv((int) Math.floor(zoom.crosshairTargetBlockPosZ), 16);
+            var pc = mc.player.chunkPosition();
+            if (Math.abs((long) cx - pc.x) <= 512 && Math.abs((long) cz - pc.z) <= 512) {
+                boolean moved = !lastZoomActive || Math.abs(cx - lastZoomCx) >= 4 || Math.abs(cz - lastZoomCz) >= 4;
+                if ((moved && now - lastZoomSentMs >= 250) || (now - lastZoomSentMs >= 1500)) {
+                    lastZoomActive = true;
+                    lastZoomCx = cx;
+                    lastZoomCz = cz;
+                    lastZoomSentMs = now;
+                    PacketDistributor.sendToServer(LabRuntime.message(
+                            LabRuntime.ZOOM, new UUID(0, 0), activeProfile, cx + "," + cz, new byte[0]));
+                }
+            }
+        } else if (lastZoomActive) {
+            lastZoomActive = false;
+            lastZoomSentMs = now;
+            PacketDistributor.sendToServer(LabRuntime.message(
+                    LabRuntime.ZOOM, new UUID(0, 0), activeProfile, "clear", new byte[0]));
+        }
     }
 
     private static void pollMailbox(Minecraft mc) {
