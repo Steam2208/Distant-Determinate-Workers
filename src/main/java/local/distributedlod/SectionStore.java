@@ -1,12 +1,16 @@
 package local.distributedlod;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
 
-/** Bounded, profile-namespaced disk + RAM store for native DH sections (detail 6..12, 64x64 columns). */
+/** Bounded, profile-and-dimension-namespaced disk + RAM store for native DH sections (detail 6..12, 64x64 columns). */
 final class SectionStore {
-    record Key(byte detail, int sx, int sz) {
+    record Key(String dimension, byte detail, int sx, int sz) {
+        Key(byte detail, int sx, int sz) {
+            this(Protocol.DEFAULT_DIMENSION, detail, sx, sz);
+        }
         int centerChunkX() {
             int shift = detail - 4;
             return (sx << shift) + (1 << Math.max(0, shift - 1));
@@ -16,8 +20,9 @@ final class SectionStore {
             return (sz << shift) + (1 << Math.max(0, shift - 1));
         }
     }
-    private static final long DEFAULT_MEMORY_BYTES = Long.getLong("dlod.memoryCacheBytes", 64L * 1024 * 1024);
+
     private final Path directory;
+    private final String profile;
     private final int maxEntries;
     private final long maxBytes;
     private final long maxMemoryBytes;
@@ -28,12 +33,19 @@ final class SectionStore {
     private long memoryBytes;
 
     SectionStore(Path parent, int maxEntries, long maxBytes) throws IOException {
+        this(parent, Protocol.PROFILE, maxEntries, maxBytes);
+    }
+
+    SectionStore(Path parent, String profile, int maxEntries, long maxBytes) throws IOException {
+        if (profile == null || profile.length() != 64 || !profile.matches("[0-9a-f]{64}"))
+            throw new IllegalArgumentException("invalid section store profile");
         if (maxEntries < 1 || maxEntries > 1_048_576 || maxBytes < Protocol.MAX_COMPRESSED || maxBytes > 17_179_869_184L)
             throw new IllegalArgumentException("section cache limits");
-        this.directory = parent.resolve("sections-" + Protocol.PROFILE);
+        this.profile = profile;
+        this.directory = parent.resolve("sections-" + profile);
         this.maxEntries = maxEntries;
         this.maxBytes = maxBytes;
-        this.maxMemoryBytes = Math.min(maxBytes, Math.max((long) Protocol.MAX_COMPRESSED, DEFAULT_MEMORY_BYTES));
+        this.maxMemoryBytes = Math.min(maxBytes, DlodConfig.maxMemoryBytes());
         Files.createDirectories(directory);
         try (var stream = Files.list(directory)) {
             var files = stream.filter(p -> p.getFileName().toString().endsWith(".sec")).limit(maxEntries + 1L).toList();
@@ -41,8 +53,8 @@ final class SectionStore {
             for (var file : files) {
                 if (sizes.size() >= maxEntries) throw new IOException("existing section cache exceeds entry budget");
                 byte[] data = readBounded(file);
-                var s = Protocol.decodeSection(data);
-                var key = new Key(s.sectionDetail(), s.sx(), s.sz());
+                var s = Protocol.decodeSection(data, profile);
+                var key = new Key(s.dimension(), s.sectionDetail(), s.sx(), s.sz());
                 if (!file.getFileName().toString().equals(name(key)) || sizes.containsKey(key))
                     throw new IOException("section cache filename/coordinate mismatch");
                 if (bytes + data.length > maxBytes) throw new IOException("existing section cache exceeds byte budget");
@@ -68,7 +80,13 @@ final class SectionStore {
         memoryBytes += data.length;
     }
 
-    private static String name(Key key) { return key.detail() + "_" + key.sx() + "_" + key.sz() + ".sec"; }
+    private static String dimTag(String dimension) {
+        return Protocol.digest(dimension.getBytes(StandardCharsets.UTF_8)).substring(0, 12);
+    }
+
+    private static String name(Key key) {
+        return dimTag(key.dimension()) + "_" + key.detail() + "_" + key.sx() + "_" + key.sz() + ".sec";
+    }
 
     private static byte[] readBounded(Path path) throws IOException {
         if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) || Files.size(path) > Protocol.MAX_COMPRESSED)
@@ -85,8 +103,8 @@ final class SectionStore {
         byte[] cached = memoryCache.get(key);
         if (cached != null) return cached;
         byte[] data = readBounded(directory.resolve(name(key)));
-        var s = Protocol.decodeSection(data);
-        if (s.sectionDetail() != key.detail() || s.sx() != key.sx() || s.sz() != key.sz())
+        var s = Protocol.decodeSection(data, profile);
+        if (!s.dimension().equals(key.dimension()) || s.sectionDetail() != key.detail() || s.sx() != key.sx() || s.sz() != key.sz())
             throw new IOException("section coordinates");
         cacheInMemory(key, data);
         return data;
@@ -98,10 +116,11 @@ final class SectionStore {
     int size() { return sizes.size(); }
     long bytes() { return bytes; }
     long memoryBytes() { return memoryBytes; }
+    String profile() { return profile; }
 
     void put(Key key, byte[] data) throws IOException {
-        var s = Protocol.decodeSection(data);
-        if (s.sectionDetail() != key.detail() || s.sx() != key.sx() || s.sz() != key.sz())
+        var s = Protocol.decodeSection(data, profile);
+        if (!s.dimension().equals(key.dimension()) || s.sectionDetail() != key.detail() || s.sx() != key.sx() || s.sz() != key.sz())
             throw new IOException("section coordinates");
         byte incoming = s.quality();
         if (sizes.containsKey(key)) {
@@ -156,4 +175,3 @@ final class SectionStore {
         return true;
     }
 }
-

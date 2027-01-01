@@ -7,6 +7,7 @@ final class SectionPlanner {
     record Task(SectionStore.Key key, byte step) {}
     record Band(byte detail, byte step, int chunkRadius) {}
 
+    private final String dimension;
     private final List<Band> bands;
     private final int maxPending;
     private final long retryMillis;
@@ -16,8 +17,13 @@ final class SectionPlanner {
     private final LinkedHashMap<Task, Long> deferred = new LinkedHashMap<>();
 
     SectionPlanner(int radiusChunks, int featuresRadiusChunks, int maxPending, long retryMillis) {
-        if (radiusChunks < 1 || radiusChunks > 512 || maxPending < 1 || maxPending > 8192)
+        this(Protocol.DEFAULT_DIMENSION, radiusChunks, featuresRadiusChunks, maxPending, retryMillis);
+    }
+
+    SectionPlanner(String dimension, int radiusChunks, int featuresRadiusChunks, int maxPending, long retryMillis) {
+        if (dimension == null || dimension.isBlank() || radiusChunks < 1 || radiusChunks > 512 || maxPending < 1 || maxPending > 8192)
             throw new IllegalArgumentException("section planner limits");
+        this.dimension = dimension;
         this.maxPending = maxPending;
         this.retryMillis = retryMillis;
         var list = new ArrayList<Band>();
@@ -41,7 +47,7 @@ final class SectionPlanner {
     }
 
     boolean wanted(SectionStore.Key key, byte step) {
-        if (!Protocol.validSection(key.detail(), key.sx(), key.sz())) return false;
+        if (!dimension.equals(key.dimension()) || !Protocol.validSection(key.detail(), key.sx(), key.sz())) return false;
         for (var band : bands) {
             if (band.detail != key.detail() || band.step != step) continue;
             for (var f : foci) if (inRange(f, key, band.chunkRadius)) return true;
@@ -69,7 +75,7 @@ final class SectionPlanner {
             for (var f : foci) {
                 int fSx = Math.floorDiv(f.x(), 1 << shift), fSz = Math.floorDiv(f.z(), 1 << shift);
                 for (int dx = -sRad; dx <= sRad; dx++) for (int dz = -sRad; dz <= sRad; dz++) {
-                    var key = new SectionStore.Key(band.detail, fSx + dx, fSz + dz);
+                    var key = new SectionStore.Key(dimension, band.detail, fSx + dx, fSz + dz);
                     if (!Protocol.validSection(key.detail(), key.sx(), key.sz())) continue;
                     if (!inRange(f, key, band.chunkRadius)) continue;
                     if (store.step(key) >= band.step) continue;

@@ -6,7 +6,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.Properties;
 
-/** Fail-closed activation of the disposable lab, independent of Minecraft/DH classes. */
+/** Runtime mode resolver: preserves strict lab opt-in while supporting normal multiplayer production launches. */
 record LabMode(Role role, boolean contributing, Path mailbox, String reason) {
     static final String MARKER_FILE = "dlod-lab.marker";
     static final String MARKER_PREFIX = "distributed-lod-lab-v1:";
@@ -18,6 +18,12 @@ record LabMode(Role role, boolean contributing, Path mailbox, String reason) {
     }
 
     boolean enabled() { return role != Role.DISABLED; }
+    boolean isLab() { return "explicit-lab-opt-in".equals(reason); }
+    boolean isProduction() { return "production".equals(reason); }
+
+    static LabMode production(boolean clientDistribution) {
+        return new LabMode(clientDistribution ? Role.CLIENT : Role.COORDINATOR, clientDistribution, null, "production");
+    }
 
     static LabMode resolve(Properties properties, boolean clientDistribution, Path gameDirectory) {
         if (!"true".equalsIgnoreCase(properties.getProperty("dlod.lab"))) {

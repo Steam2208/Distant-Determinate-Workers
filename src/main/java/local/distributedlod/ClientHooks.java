@@ -18,6 +18,7 @@ final class ClientHooks {
     static final int MAX_WORKER_TASKS = 48;
     static final int MAX_IMPORT_QUEUE = 512;
     static final int MAX_CONCURRENT_IMPORTS = 8;
+    static final int MAX_LOCAL_FEATURE_SECTIONS = 3;
     static final boolean worker = LabRuntime.mode.contributing();
     static final Path mailbox = LabRuntime.mode.mailbox();
 
@@ -29,13 +30,22 @@ final class ClientHooks {
     static final Set<Long> activeSections = new HashSet<>();
     static final Map<UUID, LabRuntime.Wire> tasks = new ConcurrentHashMap<>();
     static final Set<UUID> finishingTasks = ConcurrentHashMap.newKeySet();
+    static final Set<UUID> cancelledTokens = ConcurrentHashMap.newKeySet();
+    private static final Semaphore localFeaturePermits = new Semaphore(MAX_LOCAL_FEATURE_SECTIONS);
     private static final AtomicInteger threadId = new AtomicInteger(1);
     private static final ExecutorService importExecutor = Executors.newFixedThreadPool(4, r -> {
         var t = new Thread(r, "dlod-client-import-" + threadId.getAndIncrement());
         t.setDaemon(true);
         return t;
     });
-    private static final ScheduledExecutorService mailboxPoller = worker ? Executors.newSingleThreadScheduledExecutor(r -> {
+    private static final ExecutorService localWorkerPool = Executors.newFixedThreadPool(
+            Math.max(2, Math.min(6, Runtime.getRuntime().availableProcessors() / 2)),
+            r -> {
+                var t = new Thread(r, "dlod-local-worker-" + threadId.getAndIncrement());
+                t.setDaemon(true);
+                return t;
+            });
+    private static final ScheduledExecutorService mailboxPoller = mailbox != null ? Executors.newSingleThreadScheduledExecutor(r -> {
         var t = new Thread(r, "dlod-client-mailbox");
         t.setDaemon(true);
         return t;
@@ -43,6 +53,10 @@ final class ClientHooks {
     static boolean dynamic;
     static long session;
     static String lastReportedRole;
+    static volatile String activeProfile = Protocol.PROFILE;
+    static volatile String activeDimension = Protocol.DEFAULT_DIMENSION;
+    static volatile ClientLocalGenerator localGenerator;
+    static volatile byte[] pendingHelloData;
 
     static void register() {
         NeoForge.EVENT_BUS.addListener(ClientHooks::tick);
@@ -53,6 +67,10 @@ final class ClientHooks {
 
     static String desiredRole() {
         if (!worker) return "viewer";
+        if (mailbox == null) {
+            if (LabRuntime.mode.isLab()) return "viewer";
+            if (!DlodConfig.clientAllowsContribution() || localGenerator == null) return "viewer";
+        }
         var plan = com.seibel.distanthorizons.core.config.Config.Common.WorldGenerator.generatorPlan.get();
         return switch (plan) {
             case DISABLED -> "viewer";
@@ -64,12 +82,19 @@ final class ClientHooks {
 
     static void receive(LabRuntime.Wire p) {
         try {
-            if (!p.profile().equals(Protocol.PROFILE)) {
-                LabRuntime.LOG.warn("DLOD_PROFILE_MISMATCH");
-                return;
-            }
             if (p.kind() == LabRuntime.HELLO) {
+                if (LabRuntime.mode.isLab() && !p.profile().equals(Protocol.PROFILE)) {
+                    LabRuntime.LOG.warn("DLOD_PROFILE_MISMATCH");
+                    return;
+                }
+                if (p.profile().length() != 64) {
+                    LabRuntime.LOG.warn("DLOD_INVALID_HELLO_PROFILE");
+                    return;
+                }
                 cancelAllTasks();
+                cancelledTokens.clear();
+                localGenerator = null;
+                pendingHelloData = (!LabRuntime.mode.isLab() && mailbox == null) ? p.data() : null;
                 synchronized (imports) {
                     imports.clear();
                     imported.clear();
@@ -77,15 +102,26 @@ final class ClientHooks {
                     activeSections.clear();
                     session++;
                 }
+                activeProfile = p.profile();
                 dynamic = p.checksum().startsWith("dynamic:");
+                String nextDim = Protocol.DEFAULT_DIMENSION;
                 int renderRadius = 64;
                 if (dynamic) {
+                    String meta = p.checksum().substring("dynamic:".length());
+                    int sep = meta.indexOf('|');
+                    String radStr = sep >= 0 ? meta.substring(0, sep) : meta;
+                    if (sep >= 0 && sep + 1 < meta.length()) nextDim = meta.substring(sep + 1);
                     try {
-                        renderRadius = Math.max(64, Math.min(512, Integer.parseInt(p.checksum().substring("dynamic:".length()))));
+                        renderRadius = Math.max(64, Math.min(512, Integer.parseInt(radStr)));
                     } catch (NumberFormatException ignored) {}
                 }
-                if (!worker) {
-                    // Pure viewer instances have no local worker backend, so keep the UI toggle disabled.
+                activeDimension = nextDim;
+                var mc = Minecraft.getInstance();
+                if (pendingHelloData != null && mc.level != null) {
+                    localGenerator = ClientLocalGenerator.create(mc.level, pendingHelloData);
+                    pendingHelloData = null;
+                }
+                if (!worker || (mailbox == null && LabRuntime.mode.isLab())) {
                     com.seibel.distanthorizons.core.config.Config.Common.WorldGenerator.generatorPlan.set(
                             com.seibel.distanthorizons.api.enums.worldGeneration.EDhApiGeneratorPlan.DISABLED);
                 }
@@ -95,30 +131,51 @@ final class ClientHooks {
                 com.seibel.distanthorizons.core.config.Config.Client.Advanced.Graphics.Quality.lodChunkRenderDistanceRadius.set(renderRadius);
                 String role = desiredRole();
                 lastReportedRole = role;
-                PacketDistributor.sendToServer(LabRuntime.message(LabRuntime.READY, p.token(), role, new byte[0]));
-                LabRuntime.LOG.info("DLOD_HANDSHAKE role={} plan={}", role,
-                        com.seibel.distanthorizons.core.config.Config.Common.WorldGenerator.generatorPlan.get());
-            } else if (p.kind() == LabRuntime.TASK && worker) {
+                PacketDistributor.sendToServer(LabRuntime.message(LabRuntime.READY, p.token(), activeProfile, role, new byte[0]));
+                LabRuntime.LOG.info("DLOD_HANDSHAKE role={} dim={} plan={} localGen={}", role, activeDimension,
+                        com.seibel.distanthorizons.core.config.Config.Common.WorldGenerator.generatorPlan.get(),
+                        localGenerator != null);
+                return;
+            }
+            if (!p.profile().equals(activeProfile)) {
+                LabRuntime.LOG.warn("DLOD_PROFILE_MISMATCH");
+                return;
+            }
+            if (p.kind() == LabRuntime.TASK && worker) {
                 if (tasks.containsKey(p.token())) return;
                 if (tasks.size() >= MAX_WORKER_TASKS) {
-                    PacketDistributor.sendToServer(LabRuntime.message(LabRuntime.FAIL, p.token(), "worker-busy", new byte[0]));
+                    PacketDistributor.sendToServer(LabRuntime.message(LabRuntime.FAIL, p.token(), activeProfile, "worker-busy", new byte[0]));
+                    return;
+                }
+                if (mailbox == null) {
+                    handleLocalTask(p);
                     return;
                 }
                 if (p.checksum().startsWith("sec:")) {
                     if (!dynamic) throw new IllegalArgumentException("section tasks require dynamic mode");
                     String[] parts = p.checksum().substring(4).split(",");
-                    if (parts.length != 4) throw new IllegalArgumentException("section task spec");
-                    byte detail = Byte.parseByte(parts[0]);
-                    int sx = Integer.parseInt(parts[1]), sz = Integer.parseInt(parts[2]);
-                    String stage = parts[3];
+                    int off;
+                    String dim;
+                    if (parts.length == 5) {
+                        dim = parts[0];
+                        off = 1;
+                    } else if (parts.length == 4) {
+                        dim = Protocol.DEFAULT_DIMENSION;
+                        off = 0;
+                    } else {
+                        throw new IllegalArgumentException("section task spec");
+                    }
+                    byte detail = Byte.parseByte(parts[off]);
+                    int sx = Integer.parseInt(parts[1 + off]), sz = Integer.parseInt(parts[2 + off]);
+                    String stage = parts[3 + off];
                     if (!stage.equals("S") && !stage.equals("C")) throw new IllegalArgumentException("task stage");
                     if (!Protocol.validSection(detail, sx, sz)) throw new IllegalArgumentException("section bounds");
                     Files.createDirectories(mailbox);
                     Path target = mailbox.resolve(p.token() + ".job"), temp = mailbox.resolve(p.token() + ".request-part");
-                    Files.writeString(temp, Protocol.PROFILE + ",sec," + detail + "," + sx + "," + sz + "," + stage, StandardOpenOption.CREATE_NEW);
+                    Files.writeString(temp, activeProfile + ",sec," + dim + "," + detail + "," + sx + "," + sz + "," + stage, StandardOpenOption.CREATE_NEW);
                     Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE);
                     tasks.put(p.token(), p);
-                    LabRuntime.LOG.info("DLOD_CLIENT_TASK {} sec={}:{},{} stage={}", p.token(), detail, sx, sz, stage);
+                    LabRuntime.LOG.info("DLOD_CLIENT_TASK {} dim={} sec={}:{},{} stage={}", p.token(), dim, detail, sx, sz, stage);
                     return;
                 }
                 String[] parts = p.checksum().split(",");
@@ -130,7 +187,7 @@ final class ClientHooks {
                     throw new IllegalArgumentException("task region");
                 Files.createDirectories(mailbox);
                 Path target = mailbox.resolve(p.token() + ".job"), temp = mailbox.resolve(p.token() + ".request-part");
-                Files.writeString(temp, Protocol.PROFILE + "," + x + "," + z + "," + stage, StandardOpenOption.CREATE_NEW);
+                Files.writeString(temp, activeProfile + "," + x + "," + z + "," + stage, StandardOpenOption.CREATE_NEW);
                 Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE);
                 tasks.put(p.token(), p);
                 LabRuntime.LOG.info("DLOD_CLIENT_TASK {} {},{} stage={}", p.token(), x, z, stage);
@@ -141,7 +198,7 @@ final class ClientHooks {
                     String prev = imported.get(p.token());
                     if (prev != null) {
                         if (!Protocol.digest(p.data()).equals(p.checksum())) throw new IllegalArgumentException("duplicate checksum");
-                        PacketDistributor.sendToServer(LabRuntime.message(LabRuntime.ACK, p.token(), prev, new byte[0]));
+                        PacketDistributor.sendToServer(LabRuntime.message(LabRuntime.ACK, p.token(), activeProfile, prev, new byte[0]));
                         return;
                     }
                     if (queued.contains(p.token())) return;
@@ -152,7 +209,7 @@ final class ClientHooks {
                 Protocol.Chunk chunkObj = null;
                 long dhSection;
                 if (Protocol.isSection(p.data())) {
-                    secObj = Protocol.decodeSection(p.data());
+                    secObj = Protocol.decodeSection(p.data(), activeProfile);
                     dhSection = DhSectionPos.encode(secObj.sectionDetail(), secObj.sx(), secObj.sz());
                 } else {
                     chunkObj = Protocol.decode(p.data());
@@ -161,7 +218,7 @@ final class ClientHooks {
                 synchronized (imports) {
                     String prev = imported.get(p.token());
                     if (prev != null) {
-                        PacketDistributor.sendToServer(LabRuntime.message(LabRuntime.ACK, p.token(), prev, new byte[0]));
+                        PacketDistributor.sendToServer(LabRuntime.message(LabRuntime.ACK, p.token(), activeProfile, prev, new byte[0]));
                         return;
                     }
                     if (queued.contains(p.token())) return;
@@ -175,9 +232,80 @@ final class ClientHooks {
         }
     }
 
+    private static void handleLocalTask(LabRuntime.Wire p) {
+        var gen = localGenerator;
+        if (gen == null || !p.checksum().startsWith("sec:")) {
+            PacketDistributor.sendToServer(LabRuntime.message(LabRuntime.FAIL, p.token(), activeProfile, "no-local-generator", new byte[0]));
+            return;
+        }
+        String[] parts = p.checksum().substring(4).split(",");
+        if (parts.length != 5) {
+            PacketDistributor.sendToServer(LabRuntime.message(LabRuntime.FAIL, p.token(), activeProfile, "invalid-sec-spec", new byte[0]));
+            return;
+        }
+        String dim = parts[0];
+        byte detail = Byte.parseByte(parts[1]);
+        int sx = Integer.parseInt(parts[2]), sz = Integer.parseInt(parts[3]);
+        byte step = parts[4].equals("S") ? Protocol.STEP_SURFACE : Protocol.STEP_FEATURES;
+        if (!dim.equals(gen.dimension()) || !Protocol.validSection(detail, sx, sz)) {
+            PacketDistributor.sendToServer(LabRuntime.message(LabRuntime.FAIL, p.token(), activeProfile, "dimension-or-bounds-mismatch", new byte[0]));
+            return;
+        }
+        final UUID token = p.token();
+        final String expectedProfile = activeProfile;
+        final long startSession = session;
+        tasks.put(token, p);
+        localWorkerPool.execute(() -> {
+            boolean acquired = false;
+            boolean handedOff = false;
+            long startedNs = System.nanoTime();
+            try {
+                if (cancelledTokens.contains(token) || session != startSession) return;
+                if (step == Protocol.STEP_FEATURES) {
+                    localFeaturePermits.acquire();
+                    acquired = true;
+                }
+                if (cancelledTokens.contains(token) || session != startSession) return;
+                byte[] bytes = gen.generateSection(detail, sx, sz, step, expectedProfile,
+                        () -> cancelledTokens.contains(token) || session != startSession);
+                if (bytes == null || cancelledTokens.contains(token) || session != startSession) return;
+                String digest = Protocol.digest(bytes);
+                long ms = (System.nanoTime() - startedNs) / 1_000_000;
+                LabRuntime.LOG.info("DLOD_LOCAL_WORKER_DONE dim={} sec={}:{},{} stage={} bytes={} ms={}",
+                        dim, detail, sx, sz, step == Protocol.STEP_SURFACE ? "S" : "C", bytes.length, ms);
+                var mc = Minecraft.getInstance();
+                handedOff = true;
+                mc.execute(() -> {
+                    cancelledTokens.remove(token);
+                    if (tasks.remove(token) != null && mc.getConnection() != null && activeProfile.equals(expectedProfile)) {
+                        PacketDistributor.sendToServer(LabRuntime.message(LabRuntime.RESULT, token, expectedProfile, digest, bytes));
+                    }
+                });
+            } catch (Throwable err) {
+                var mc = Minecraft.getInstance();
+                handedOff = true;
+                mc.execute(() -> {
+                    cancelledTokens.remove(token);
+                    if (tasks.remove(token) != null && mc.getConnection() != null && activeProfile.equals(expectedProfile)) {
+                        PacketDistributor.sendToServer(LabRuntime.message(LabRuntime.FAIL, token, expectedProfile, "local-generation-failed", new byte[0]));
+                    }
+                });
+                LabRuntime.LOG.warn("DLOD_LOCAL_TASK_FAILED sec={}:{},{}", detail, sx, sz, err);
+            } finally {
+                if (acquired) localFeaturePermits.release();
+                if (!handedOff) {
+                    cancelledTokens.remove(token);
+                    tasks.remove(token);
+                }
+            }
+        });
+    }
+
     /** Cancel only the given UUID request; a reconnect or cancellation must not leave the old job running. */
     static void cancelTask(UUID token) {
+        cancelledTokens.add(token);
         if (tasks.remove(token) == null) return;
+        if (mailbox == null) return;
         try {
             Files.writeString(mailbox.resolve(token + ".cancel"), "cancel", StandardOpenOption.CREATE_NEW);
         } catch (FileAlreadyExistsException ignored) { /* Cancellation is idempotent. */ }
@@ -193,23 +321,25 @@ final class ClientHooks {
     static void tick(ClientTickEvent.Post e) {
         var mc = Minecraft.getInstance();
         try {
-            Path control = Path.of("dlod-control.txt");
-            if (Files.isRegularFile(control)) {
-                String cmd = Files.readString(control).trim();
-                Files.delete(control);
-                if (cmd.equals("screenshot")) {
-                    net.minecraft.client.Screenshot.grab(mc.gameDirectory, mc.getMainRenderTarget(),
-                            text -> LabRuntime.LOG.info("DLOD_SCREENSHOT {}", text.getString()));
-                }
-                if (cmd.equals("stop")) mc.stop();
-                if (cmd.equals("probe-target") || cmd.equals("replay-target")) LabChecks.control(cmd);
-                if (cmd.equals("plan-disabled")) {
-                    com.seibel.distanthorizons.core.config.Config.Common.WorldGenerator.generatorPlan.set(
-                            com.seibel.distanthorizons.api.enums.worldGeneration.EDhApiGeneratorPlan.DISABLED);
-                }
-                if (cmd.equals("plan-enabled")) {
-                    com.seibel.distanthorizons.core.config.Config.Common.WorldGenerator.generatorPlan.set(
-                            com.seibel.distanthorizons.api.enums.worldGeneration.EDhApiGeneratorPlan.SURFACE_THEN_CHUNKS);
+            if (LabRuntime.mode.isLab()) {
+                Path control = Path.of("dlod-control.txt");
+                if (Files.isRegularFile(control)) {
+                    String cmd = Files.readString(control).trim();
+                    Files.delete(control);
+                    if (cmd.equals("screenshot")) {
+                        net.minecraft.client.Screenshot.grab(mc.gameDirectory, mc.getMainRenderTarget(),
+                                text -> LabRuntime.LOG.info("DLOD_SCREENSHOT {}", text.getString()));
+                    }
+                    if (cmd.equals("stop")) mc.stop();
+                    if (cmd.equals("probe-target") || cmd.equals("replay-target")) LabChecks.control(cmd);
+                    if (cmd.equals("plan-disabled")) {
+                        com.seibel.distanthorizons.core.config.Config.Common.WorldGenerator.generatorPlan.set(
+                                com.seibel.distanthorizons.api.enums.worldGeneration.EDhApiGeneratorPlan.DISABLED);
+                    }
+                    if (cmd.equals("plan-enabled")) {
+                        com.seibel.distanthorizons.core.config.Config.Common.WorldGenerator.generatorPlan.set(
+                                com.seibel.distanthorizons.api.enums.worldGeneration.EDhApiGeneratorPlan.SURFACE_THEN_CHUNKS);
+                    }
                 }
             }
         } catch (Exception ex) {
@@ -217,6 +347,8 @@ final class ClientHooks {
         }
         if (mc.level == null || mc.getConnection() == null) {
             lastReportedRole = null;
+            localGenerator = null;
+            pendingHelloData = null;
             synchronized (imports) {
                 if (!tasks.isEmpty() || !imports.isEmpty() || !activeSections.isEmpty()) session++;
                 imports.clear();
@@ -227,40 +359,45 @@ final class ClientHooks {
             cancelAllTasks();
             return;
         }
+        if (pendingHelloData != null && localGenerator == null) {
+            localGenerator = ClientLocalGenerator.create(mc.level, pendingHelloData);
+            pendingHelloData = null;
+        }
         if (lastReportedRole != null) {
-            if (!worker && com.seibel.distanthorizons.core.config.Config.Common.WorldGenerator.generatorPlan.get().generationEnabled) {
+            if ((!worker || (mailbox == null && LabRuntime.mode.isLab()))
+                    && com.seibel.distanthorizons.core.config.Config.Common.WorldGenerator.generatorPlan.get().generationEnabled) {
                 com.seibel.distanthorizons.core.config.Config.Common.WorldGenerator.generatorPlan.set(
                         com.seibel.distanthorizons.api.enums.worldGeneration.EDhApiGeneratorPlan.DISABLED);
-                LabRuntime.LOG.info("DLOD_VIEWER_ONLY_PLAN_LOCKED reason=no-local-worker-mailbox");
+                LabRuntime.LOG.info("DLOD_VIEWER_ONLY_PLAN_LOCKED reason=no-local-worker");
             } else {
                 String role = desiredRole();
                 if (!role.equals(lastReportedRole)) {
                     lastReportedRole = role;
                     cancelAllTasks();
-                    PacketDistributor.sendToServer(LabRuntime.message(LabRuntime.READY, new UUID(0, 0), role, new byte[0]));
+                    PacketDistributor.sendToServer(LabRuntime.message(LabRuntime.READY, new UUID(0, 0), activeProfile, role, new byte[0]));
                     LabRuntime.LOG.info("DLOD_GENERATOR_PLAN_TOGGLED role={} plan={}", role,
                             com.seibel.distanthorizons.core.config.Config.Common.WorldGenerator.generatorPlan.get());
                 }
             }
         }
         drainNextImport(mc);
-        if (worker) pollMailbox(mc);
+        if (worker && mailbox != null) pollMailbox(mc);
     }
 
     private static void pollMailbox(Minecraft mc) {
-        if (!worker || tasks.isEmpty() || mc.level == null || mc.getConnection() == null) return;
+        if (!worker || mailbox == null || tasks.isEmpty() || mc.level == null || mc.getConnection() == null) return;
         for (UUID token : List.copyOf(tasks.keySet())) {
             if (!tasks.containsKey(token) || !finishingTasks.add(token)) continue;
             boolean dispatched = false;
             try {
                 Path failed = mailbox.resolve(token + ".error");
                 if (Files.isRegularFile(failed, LinkOption.NOFOLLOW_LINKS)) {
-                    Files.delete(failed);
+                    Files.deleteIfExists(failed);
                     dispatched = true;
                     mc.execute(() -> {
                         finishingTasks.remove(token);
                         if (tasks.remove(token) != null && mc.getConnection() != null) {
-                            PacketDistributor.sendToServer(LabRuntime.message(LabRuntime.FAIL, token, "worker-generation-failed", new byte[0]));
+                            PacketDistributor.sendToServer(LabRuntime.message(LabRuntime.FAIL, token, activeProfile, "worker-generation-failed", new byte[0]));
                         }
                     });
                     continue;
@@ -272,15 +409,15 @@ final class ClientHooks {
                         data = input.readNBytes(Protocol.MAX_COMPRESSED + 1);
                     }
                     if (data.length > Protocol.MAX_COMPRESSED) throw new IllegalArgumentException("worker result size");
-                    if (Protocol.isSection(data)) Protocol.decodeSection(data);
+                    if (Protocol.isSection(data)) Protocol.decodeSection(data, activeProfile);
                     else Protocol.decode(data);
                     String digest = Protocol.digest(data);
-                    Files.delete(output);
+                    Files.deleteIfExists(output);
                     dispatched = true;
                     mc.execute(() -> {
                         finishingTasks.remove(token);
                         if (tasks.remove(token) != null && mc.getConnection() != null) {
-                            PacketDistributor.sendToServer(LabRuntime.message(LabRuntime.RESULT, token, digest, data));
+                            PacketDistributor.sendToServer(LabRuntime.message(LabRuntime.RESULT, token, activeProfile, digest, data));
                         }
                     });
                 }
@@ -292,7 +429,7 @@ final class ClientHooks {
                 mc.execute(() -> {
                     finishingTasks.remove(token);
                     if (mc.getConnection() != null) {
-                        PacketDistributor.sendToServer(LabRuntime.message(LabRuntime.FAIL, token, "worker-result-unreadable", new byte[0]));
+                        PacketDistributor.sendToServer(LabRuntime.message(LabRuntime.FAIL, token, activeProfile, "worker-result-unreadable", new byte[0]));
                     }
                 });
             } finally {
@@ -304,7 +441,7 @@ final class ClientHooks {
     private static String ackTag(QueuedImport item) {
         if (item.sectionObj() != null) {
             var s = item.sectionObj();
-            return "imported-sec:" + s.sectionDetail() + "," + s.sx() + "," + s.sz();
+            return "imported-sec:" + s.dimension() + "," + s.sectionDetail() + "," + s.sx() + "," + s.sz();
         }
         var c = item.chunk();
         return "imported:" + c.x() + "," + c.z();
@@ -313,6 +450,7 @@ final class ClientHooks {
     private static void drainNextImport(Minecraft mc) {
         if (mc.level == null || mc.getConnection() == null || DhApi.Delayed.worldProxy == null || SharedApi.getAbstractDhWorld() == null)
             return;
+        final String currentDim = mc.level.dimension().location().toString();
         var wrapper = ClientLevelWrapper_neoforge.getWrapper(mc.level);
         var level = SharedApi.getAbstractDhWorld().getLevel(wrapper);
         if (level == null) return;
@@ -324,7 +462,14 @@ final class ClientHooks {
             synchronized (imports) {
                 if (activeSections.size() >= MAX_CONCURRENT_IMPORTS || imports.isEmpty()) return;
                 QueuedImport head = null;
-                for (var item : imports) {
+                var scan = imports.iterator();
+                while (scan.hasNext()) {
+                    var item = scan.next();
+                    if (item.sectionObj() != null && !item.sectionObj().dimension().equals(currentDim)) {
+                        scan.remove();
+                        queued.remove(item.token());
+                        continue;
+                    }
                     if (!activeSections.contains(item.section())) {
                         head = item;
                         break;
@@ -395,8 +540,8 @@ final class ClientHooks {
                         int shift = s.sectionDetail() - 4;
                         int ccx = (s.sx() << shift) + (1 << Math.max(0, shift - 1));
                         int ccz = (s.sz() << shift) + (1 << Math.max(0, shift - 1));
-                        LabRuntime.LOG.info("DLOD_IMPORTED {},{} sec={}:{},{} columns=4096 preliminaryStep={} digest={}",
-                                ccx, ccz, s.sectionDetail(), s.sx(), s.sz(), stepLabel, item.checksum());
+                        LabRuntime.LOG.info("DLOD_IMPORTED {},{} dim={} sec={}:{},{} columns=4096 preliminaryStep={} digest={}",
+                                ccx, ccz, s.dimension(), s.sectionDetail(), s.sx(), s.sz(), stepLabel, item.checksum());
                     } else {
                         var c = item.chunk();
                         String stepLabel = c.quality() == Protocol.STEP_SURFACE ? "SURFACE" : "FEATURES";
@@ -404,7 +549,7 @@ final class ClientHooks {
                                 c.x(), c.z(), stepLabel, item.checksum());
                     }
                     if (mc.getConnection() != null) {
-                        PacketDistributor.sendToServer(LabRuntime.message(LabRuntime.ACK, item.token(), tag, new byte[0]));
+                        PacketDistributor.sendToServer(LabRuntime.message(LabRuntime.ACK, item.token(), activeProfile, tag, new byte[0]));
                     }
                 }
                 drainNextImport(mc);

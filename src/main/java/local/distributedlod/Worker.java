@@ -130,7 +130,7 @@ final class Worker {
             if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || Files.size(file) > 256)
                 throw new IllegalArgumentException("worker request size/type");
             String[] request = Files.readString(file).trim().split(",");
-            if (request.length == 6 && request[1].equals("sec") && request[0].equals(Protocol.PROFILE)) {
+            if ((request.length == 6 || request.length == 7) && request[1].equals("sec") && request[0].equals(Protocol.PROFILE)) {
                 launchSectionJob(server, file, output, id, request);
                 return;
             }
@@ -212,9 +212,11 @@ final class Worker {
     }
 
     private static void launchSectionJob(MinecraftServer server, Path file, Path output, String taskId, String[] request) {
-        byte detail = Byte.parseByte(request[2]);
-        int sx = Integer.parseInt(request[3]), sz = Integer.parseInt(request[4]);
-        String stage = request[5];
+        int off = request.length == 7 ? 1 : 0;
+        String dimension = off == 1 ? request[2] : Protocol.DEFAULT_DIMENSION;
+        byte detail = Byte.parseByte(request[2 + off]);
+        int sx = Integer.parseInt(request[3 + off]), sz = Integer.parseInt(request[4 + off]);
+        String stage = request[5 + off];
         if (!stage.equals("S") && !stage.equals("C")) throw new IllegalArgumentException("worker section stage");
         if (!Protocol.validSection(detail, sx, sz)) throw new IllegalArgumentException("worker section bounds");
         if (stage.equals("C") && detail != Protocol.MIN_SECTION_DETAIL)
@@ -223,7 +225,8 @@ final class Worker {
             throw new IllegalStateException("worker session budget exhausted");
 
         final long started = System.nanoTime();
-        var level = server.overworld();
+        var level = findLevel(server, dimension);
+        if (level == null) throw new IllegalArgumentException("unknown worker dimension " + dimension);
 
         if (stage.equals("S")) {
             var rough = roughGenerator(level);
@@ -231,7 +234,7 @@ final class Worker {
             inFlight.put(taskId, new InFlightEntry(List.of(), 0, false));
             encodePool.execute(() -> {
                 try {
-                    byte[] bytes = DhImportData.encodeRoughSectionPayload(level, rough, detail, sx, sz, () -> cancelled(taskId));
+                    byte[] bytes = DhImportData.encodeRoughSectionPayload(level, rough, dimension, Protocol.PROFILE, detail, sx, sz, () -> cancelled(taskId));
                     if (bytes == null || cancelled(taskId)) {
                         server.execute(() -> finishOnServer(server, taskId, file, false, true, null));
                         return;
@@ -239,8 +242,8 @@ final class Worker {
                     publishResult(output, file, taskId, bytes);
                     server.execute(() -> {
                         int genIndex = ++generated;
-                        LabRuntime.LOG.info("DLOD_WORKER_DONE sec={}:{},{} stage=S bytes={} ms={} heapMiB={} generated={}",
-                                detail, sx, sz, bytes.length, (System.nanoTime() - started) / 1_000_000,
+                        LabRuntime.LOG.info("DLOD_WORKER_DONE sec={}:{}:{},{} stage=S bytes={} ms={} heapMiB={} generated={}",
+                                dimension, detail, sx, sz, bytes.length, (System.nanoTime() - started) / 1_000_000,
                                 (Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / 1048576, genIndex);
                         finishOnServer(server, taskId, file, false, false, null);
                     });
@@ -316,7 +319,7 @@ final class Worker {
                     boolean hasSkyLight = level.dimensionType().hasSkyLight();
                     encodePool.execute(() -> {
                         try {
-                            byte[] bytes = DhImportData.encodeFeaturesSection(wrapper, grid, neighborLists,
+                            byte[] bytes = DhImportData.encodeFeaturesSection(wrapper, dimension, Protocol.PROFILE, grid, neighborLists,
                                     sx, sz, min, height, hasSkyLight, () -> cancelled(taskId));
                             if (bytes == null || cancelled(taskId)) {
                                 server.execute(() -> finishOnServer(server, taskId, file, false, true, null));
@@ -339,6 +342,13 @@ final class Worker {
                 }
             }, server);
         });
+    }
+
+    private static ServerLevel findLevel(MinecraftServer server, String dimension) {
+        for (var sl : server.getAllLevels()) {
+            if (sl.dimension().location().toString().equals(dimension)) return sl;
+        }
+        return null;
     }
 
     private static void launchRoughChunkJob(MinecraftServer server, ServerLevel level, IRoughGenerator rough,

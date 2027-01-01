@@ -1,20 +1,29 @@
 package local.distributedlod;
 
+import com.seibel.distanthorizons.common.wrappers.chunk.ChunkWrapper_neoforge;
+import com.seibel.distanthorizons.common.wrappers.world.ServerLevelWrapper_neoforge;
+import com.seibel.distanthorizons.core.wrapperInterfaces.chunk.IChunkWrapper;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.neoforged.neoforge.network.PacketDistributor;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
+import java.util.concurrent.*;
 
-/** Dynamic lab coordinator: pure conductor and bounded LOD DB scheduling native DH sections (detail 10..6). */
+/** Dynamic coordinator: per-dimension conductor and bounded section DB without server chunk generation. */
 final class DynamicCoordinator {
-    private static final int RADIUS = Integer.getInteger("dlod.radiusChunks", 20);
-    private static final int FEATURES_RADIUS = Integer.getInteger("dlod.featuresRadiusChunks", 24);
-    private static final int CACHE_ENTRIES = Integer.getInteger("dlod.maxCachedChunks", 8192);
-    private static final long CACHE_BYTES = Long.getLong("dlod.maxCacheBytes", 256L * 1024 * 1024);
-    private static final int WORKER_WINDOW = Math.max(1, Math.min(48, Integer.getInteger("dlod.workerWindow", 24)));
-    private static final int IMPORT_WINDOW = Math.max(1, Math.min(128, Integer.getInteger("dlod.importWindow", 64)));
+    private final int radius;
+    private final int featuresRadius;
+    private final int cacheEntries;
+    private final long cacheBytes;
+    private final int workerWindow;
+    private final int importWindow;
+    private final boolean labMode;
+    private final Path directory;
 
     enum WorkerPlan {
         NONE(false, false), SURFACE(true, false), CHUNKS(false, true), BOTH(true, true);
@@ -32,173 +41,328 @@ final class DynamicCoordinator {
         }
     }
 
-    private final SectionPlanner planner = new SectionPlanner(RADIUS, FEATURES_RADIUS, 4096, 60000);
-    private final Map<UUID, WorkerPlan> workerPlans = new HashMap<>();
-    private final Map<UUID, SectionDeliveryState> deliveries = new HashMap<>();
-    private final LinkedHashSet<DynamicPlanner.Pos> modifiedChunks = new LinkedHashSet<>();
-    private final Map<UUID, Lease> activeLeases = new LinkedHashMap<>();
-    private final Set<SectionStore.Key> activeKeys = new HashSet<>();
-    private final Path directory;
-    private final Path modifiedFile;
-    private SectionStore store;
-    private List<DynamicPlanner.Focus> lastFoci = List.of();
-    private int cycles, cursor, workerCursor, accepted, acceptedSurface, acceptedChunks;
-
     private record Lease(UUID token, UUID owner, SectionPlanner.Task task, long deadline) {}
 
+    private final class DimState {
+        final String dimension;
+        final String profile;
+        final byte[] manifestBytes;
+        final SectionPlanner planner;
+        final SectionStore store;
+        final Path modifiedFile;
+        final LinkedHashSet<DynamicPlanner.Pos> modifiedChunks = new LinkedHashSet<>();
+        final Map<UUID, WorkerPlan> workerPlans = new HashMap<>();
+        final Map<UUID, SectionDeliveryState> deliveries = new HashMap<>();
+        final Map<UUID, Lease> activeLeases = new LinkedHashMap<>();
+        final Set<SectionStore.Key> activeKeys = new HashSet<>();
+        final LinkedHashSet<SectionStore.Key> dirtyRealSections = new LinkedHashSet<>();
+        final Set<SectionStore.Key> bakingRealSections = new HashSet<>();
+        List<DynamicPlanner.Focus> lastFoci = List.of();
+        int cycles, cursor, workerCursor, accepted, acceptedSurface, acceptedChunks;
+
+        DimState(String dimension, String profile, byte[] manifestBytes) {
+            this.dimension = dimension;
+            this.profile = profile;
+            this.manifestBytes = manifestBytes;
+            this.planner = new SectionPlanner(dimension, radius, featuresRadius, 4096, 60000);
+            this.modifiedFile = directory.resolve("modified-" + profile + ".txt");
+            try {
+                this.store = new SectionStore(directory, profile, cacheEntries, cacheBytes);
+                if (Files.isRegularFile(modifiedFile, LinkOption.NOFOLLOW_LINKS)) {
+                    for (String line : Files.readAllLines(modifiedFile)) {
+                        String trimmed = line.trim();
+                        if (trimmed.isEmpty()) continue;
+                        String[] parts = trimmed.split(",");
+                        if (parts.length != 2) continue;
+                        var pos = new DynamicPlanner.Pos(Integer.parseInt(parts[0]), Integer.parseInt(parts[1]));
+                        if (DynamicPlanner.valid(pos.x(), pos.z())) {
+                            modifiedChunks.add(pos);
+                            store.remove(new SectionStore.Key(dimension, (byte) 6, Math.floorDiv(pos.x(), 4), Math.floorDiv(pos.z(), 4)));
+                        }
+                    }
+                }
+            } catch (Exception error) {
+                throw new IllegalStateException("Cannot open bounded section cache for " + dimension, error);
+            }
+            LabRuntime.LOG.info("DLOD_DYNAMIC_DIM_READY dim={} profile={} restored={} modified={}",
+                    dimension, profile, store.size(), modifiedChunks.size());
+        }
+    }
+
+    private final Map<String, DimState> dims = new LinkedHashMap<>();
+    private final Map<UUID, String> playerDims = new HashMap<>();
+    private final ExecutorService realBakePool = Executors.newSingleThreadExecutor(r -> {
+        var t = new Thread(r, "dlod-real-section-bake");
+        t.setDaemon(true);
+        return t;
+    });
+    private int totalCycles;
+
     DynamicCoordinator(Path directory) {
+        this(directory, true);
+    }
+
+    DynamicCoordinator(Path directory, boolean labMode) {
         this.directory = directory;
-        this.modifiedFile = directory.resolve("profile-" + Protocol.PROFILE + "-modified.txt");
+        this.labMode = labMode;
+        this.radius = DlodConfig.radiusChunks(labMode ? 20 : 512);
+        this.featuresRadius = DlodConfig.featuresRadiusChunks();
+        this.cacheEntries = DlodConfig.maxCachedSections();
+        this.cacheBytes = DlodConfig.maxCacheBytes();
+        this.workerWindow = DlodConfig.workerWindow();
+        this.importWindow = DlodConfig.importWindow();
     }
 
     static long now() { return System.nanoTime() / 1_000_000; }
-    String hello() { return "dynamic:" + RADIUS; }
 
-    void start() {
-        try {
-            store = new SectionStore(directory, CACHE_ENTRIES, CACHE_BYTES);
-            if (Files.isRegularFile(modifiedFile, LinkOption.NOFOLLOW_LINKS)) {
-                for (String line : Files.readAllLines(modifiedFile)) {
-                    String trimmed = line.trim();
-                    if (trimmed.isEmpty()) continue;
-                    String[] parts = trimmed.split(",");
-                    if (parts.length != 2) continue;
-                    var pos = new DynamicPlanner.Pos(Integer.parseInt(parts[0]), Integer.parseInt(parts[1]));
-                    if (DynamicPlanner.valid(pos.x(), pos.z())) {
-                        modifiedChunks.add(pos);
-                        store.remove(new SectionStore.Key((byte) 6, Math.floorDiv(pos.x(), 4), Math.floorDiv(pos.z(), 4)));
-                    }
-                }
+    private DimState getOrCreateDim(ServerLevel level) {
+        String dimId = level.dimension().location().toString();
+        return dims.computeIfAbsent(dimId, id -> {
+            String manifest = labMode
+                    ? Protocol.MANIFEST
+                    : Protocol.manifestFor(level.getSeed(), id, level.getMinBuildHeight(), level.getHeight(),
+                            level.getChunkSource().getGenerator().getClass().getSimpleName());
+            byte[] manifestBytes = labMode ? manifest.getBytes(StandardCharsets.UTF_8) : WorldGenBundle.pack(level);
+            String profile = labMode ? Protocol.PROFILE : Protocol.digest(manifest.getBytes(StandardCharsets.UTF_8));
+            return new DimState(id, profile, manifestBytes);
+        });
+    }
+
+    void start(MinecraftServer server) {
+        if (server != null) {
+            for (var level : server.getAllLevels()) {
+                getOrCreateDim(level);
             }
-        } catch (Exception error) {
-            throw new IllegalStateException("Cannot open bounded section cache", error);
         }
-        LabRuntime.LOG.info("DLOD_DYNAMIC_STARTED radiusChunks={} featuresRadius={} cacheEntries={} cacheBytes={} restored={} modified={}",
-                RADIUS, FEATURES_RADIUS, CACHE_ENTRIES, CACHE_BYTES, store.size(), modifiedChunks.size());
+        LabRuntime.LOG.info("DLOD_DYNAMIC_STARTED mode={} radiusChunks={} featuresRadius={} cacheEntries={} cacheBytes={} dims={}",
+                labMode ? "lab" : "production", radius, featuresRadius, cacheEntries, cacheBytes, dims.size());
+    }
+
+    void sendHello(ServerPlayer player) {
+        var level = player.serverLevel();
+        var dim = getOrCreateDim(level);
+        UUID id = player.getUUID();
+        String prevDimId = playerDims.put(id, dim.dimension);
+        if (prevDimId != null && !prevDimId.equals(dim.dimension)) {
+            var prev = dims.get(prevDimId);
+            if (prev != null) removePlayerFromDim(player.getServer(), prev, id, "dimension-change");
+        }
+        LabRuntime.ready.remove(id);
+        String helloTag = "dynamic:" + radius + "|" + dim.dimension;
+        send(player, dim.profile, LabRuntime.HELLO, new UUID(0, 0), helloTag, dim.manifestBytes);
     }
 
     void logout(ServerPlayer player) {
-        workerPlans.remove(player.getUUID());
-        deliveries.remove(player.getUUID());
-        for (var lease : List.copyOf(activeLeases.values())) {
-            if (lease.owner.equals(player.getUUID())) cancelLease(player.getServer(), lease, false, "disconnect");
+        UUID id = player.getUUID();
+        String dimId = playerDims.remove(id);
+        if (dimId != null) {
+            var dim = dims.get(dimId);
+            if (dim != null) removePlayerFromDim(player.getServer(), dim, id, "disconnect");
         }
     }
 
-    void markModified(MinecraftServer server, int cx, int cz) {
+    private void removePlayerFromDim(MinecraftServer server, DimState dim, UUID playerId, String reason) {
+        dim.workerPlans.remove(playerId);
+        dim.deliveries.remove(playerId);
+        for (var lease : List.copyOf(dim.activeLeases.values())) {
+            if (lease.owner.equals(playerId)) cancelLease(server, dim, lease, false, reason);
+        }
+    }
+
+    void markModified(MinecraftServer server, ServerLevel level, int cx, int cz) {
         if (!DynamicPlanner.valid(cx, cz)) return;
+        var dim = dims.get(level.dimension().location().toString());
+        if (dim == null) return;
         var pos = new DynamicPlanner.Pos(cx, cz);
-        boolean added = modifiedChunks.add(pos);
-        while (modifiedChunks.size() > 65536) modifiedChunks.remove(modifiedChunks.iterator().next());
+        boolean added = dim.modifiedChunks.add(pos);
+        while (dim.modifiedChunks.size() > 65536) dim.modifiedChunks.remove(dim.modifiedChunks.iterator().next());
         if (added) {
             try {
-                Files.createDirectories(modifiedFile.getParent());
-                Files.writeString(modifiedFile, cx + "," + cz + "\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+                Files.createDirectories(dim.modifiedFile.getParent());
+                Files.writeString(dim.modifiedFile, cx + "," + cz + "\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
             } catch (IOException error) { LabRuntime.LOG.warn("DLOD_MODIFIED_PERSIST_FAILED {},{}", cx, cz, error); }
         }
-        var fineKey = new SectionStore.Key((byte) 6, Math.floorDiv(cx, 4), Math.floorDiv(cz, 4));
-        if (store != null) {
-            try {
-                if (store.remove(fineKey)) LabRuntime.LOG.info("DLOD_CACHE_INVALIDATED sec=6:{},{}", fineKey.sx(), fineKey.sz());
-            } catch (IOException error) { LabRuntime.LOG.warn("DLOD_CACHE_INVALIDATE_FAILED {},{}", cx, cz, error); }
-        }
-        planner.complete(new SectionPlanner.Task(fineKey, Protocol.STEP_SURFACE));
-        planner.complete(new SectionPlanner.Task(fineKey, Protocol.STEP_FEATURES));
-        for (var state : deliveries.values()) state.skip(fineKey);
-        if (activeKeys.contains(fineKey)) {
-            for (var lease : List.copyOf(activeLeases.values())) {
-                if (lease.task.key().equals(fineKey)) cancelLease(server, lease, false, "modified");
+        var fineKey = new SectionStore.Key(dim.dimension, (byte) 6, Math.floorDiv(cx, 4), Math.floorDiv(cz, 4));
+        try {
+            if (dim.store.remove(fineKey)) {
+                LabRuntime.LOG.info("DLOD_CACHE_INVALIDATED dim={} sec=6:{},{}", dim.dimension, fineKey.sx(), fineKey.sz());
+            }
+        } catch (IOException error) { LabRuntime.LOG.warn("DLOD_CACHE_INVALIDATE_FAILED {},{}", cx, cz, error); }
+        dim.planner.complete(new SectionPlanner.Task(fineKey, Protocol.STEP_SURFACE));
+        dim.planner.complete(new SectionPlanner.Task(fineKey, Protocol.STEP_FEATURES));
+        for (var state : dim.deliveries.values()) state.skip(fineKey);
+        if (!labMode) dim.dirtyRealSections.add(fineKey);
+        if (dim.activeKeys.contains(fineKey)) {
+            for (var lease : List.copyOf(dim.activeLeases.values())) {
+                if (lease.task.key().equals(fineKey)) cancelLease(server, dim, lease, false, "modified");
             }
         }
     }
 
     void tick(MinecraftServer server) {
         long time = now();
-        cycles++;
-        var players = server.getPlayerList().getPlayers().stream()
-                .filter(p -> LabRuntime.ready.containsKey(p.getUUID()) && p.level() == server.overworld()).toList();
-        var foci = players.stream().map(p -> new DynamicPlanner.Focus(p.chunkPosition().x, p.chunkPosition().z)).toList();
-        if (!foci.equals(lastFoci) || cycles % 10 == 1) {
-            planner.refresh(foci, store, modifiedChunks, time);
-            lastFoci = foci;
+        totalCycles++;
+        for (var level : server.getAllLevels()) {
+            var dim = dims.get(level.dimension().location().toString());
+            if (dim == null) continue;
+            tickDim(server, level, dim, time);
         }
-        for (var lease : List.copyOf(activeLeases.values())) {
-            if (!planner.wanted(lease.task.key(), lease.task.step())
+    }
+
+    private void tickDim(MinecraftServer server, ServerLevel level, DimState dim, long time) {
+        dim.cycles++;
+        var players = level.players().stream()
+                .filter(p -> LabRuntime.ready.containsKey(p.getUUID())
+                        && dim.dimension.equals(playerDims.get(p.getUUID())))
+                .toList();
+        var foci = players.stream().map(p -> new DynamicPlanner.Focus(p.chunkPosition().x, p.chunkPosition().z)).toList();
+        if (!foci.equals(dim.lastFoci) || dim.cycles % 10 == 1) {
+            dim.planner.refresh(foci, dim.store, dim.modifiedChunks, time);
+            dim.lastFoci = foci;
+        }
+        for (var lease : List.copyOf(dim.activeLeases.values())) {
+            if (!dim.planner.wanted(lease.task.key(), lease.task.step())
                     || !LabRuntime.ready.containsKey(lease.owner) || time >= lease.deadline) {
-                cancelLease(server, lease, time >= lease.deadline, "moved-disconnected-or-expired");
+                cancelLease(server, dim, lease, time >= lease.deadline, "moved-disconnected-or-expired");
             }
         }
-        pump(server, players, time);
-        if (cycles % 200 == 0) {
-            LabRuntime.LOG.info("DLOD_DYNAMIC_STATUS clients={} pending={} active={} accepted={} surface={} features={} cached={} bytes={} ramBytes={}",
-                    players.size(), planner.pendingCount(), activeLeases.size(), accepted, acceptedSurface, acceptedChunks,
-                    store.size(), store.bytes(), store.memoryBytes());
+        pump(dim, players, time);
+        if (!labMode && dim.cycles % 20 == 0 && !dim.dirtyRealSections.isEmpty() && dim.bakingRealSections.isEmpty()) {
+            tryBakeDirtyRealSection(server, level, dim);
+        }
+        if (totalCycles % 200 == 0 && (!players.isEmpty() || !dim.activeLeases.isEmpty())) {
+            LabRuntime.LOG.info("DLOD_DYNAMIC_STATUS dim={} clients={} pending={} active={} accepted={} surface={} features={} cached={} bytes={} ramBytes={}",
+                    dim.dimension, players.size(), dim.planner.pendingCount(), dim.activeLeases.size(),
+                    dim.accepted, dim.acceptedSurface, dim.acceptedChunks,
+                    dim.store.size(), dim.store.bytes(), dim.store.memoryBytes());
         }
         if (players.isEmpty()) return;
         var workers = players.stream().filter(p -> Boolean.TRUE.equals(LabRuntime.ready.get(p.getUUID()))).toList();
-        if (!workers.isEmpty()) dispatchNext(server, workers, time);
+        if (!workers.isEmpty()) dispatchNext(server, dim, workers, time);
     }
 
-    private int leasesFor(UUID owner) {
+    private void tryBakeDirtyRealSection(MinecraftServer server, ServerLevel level, DimState dim) {
+        var it = dim.dirtyRealSections.iterator();
+        if (!it.hasNext()) return;
+        var fineKey = it.next();
+        it.remove();
+        var chunkSource = level.getChunkSource();
+        int baseCx = fineKey.sx() * 4, baseCz = fineKey.sz() * 4;
+        var wrapper = ServerLevelWrapper_neoforge.getWrapper(level);
+        var grid = new ChunkWrapper_neoforge[4][4];
+        for (int ox = 0; ox < 4; ox++) for (int oz = 0; oz < 4; oz++) {
+            var chunk = chunkSource.getChunk(baseCx + ox, baseCz + oz, ChunkStatus.FULL, false);
+            if (chunk == null) return;
+            grid[ox][oz] = new ChunkWrapper_neoforge(chunk, wrapper);
+        }
+        @SuppressWarnings("unchecked")
+        List<IChunkWrapper>[][] neighbors = new List[4][4];
+        for (int ox = 0; ox < 4; ox++) for (int oz = 0; oz < 4; oz++) {
+            var near = new ArrayList<IChunkWrapper>(9);
+            for (int dx = -1; dx <= 1; dx++) for (int dz = -1; dz <= 1; dz++) {
+                int nx = ox + dx, nz = oz + dz;
+                if (nx >= 0 && nx < 4 && nz >= 0 && nz < 4) near.add(grid[nx][nz]);
+                else {
+                    var n = chunkSource.getChunk(baseCx + ox + dx, baseCz + oz + dz, ChunkStatus.SURFACE, false);
+                    if (n != null) near.add(new ChunkWrapper_neoforge(n, wrapper));
+                }
+            }
+            neighbors[ox][oz] = near;
+        }
+        int min = level.getMinBuildHeight(), height = level.getHeight();
+        boolean sky = level.dimensionType().hasSkyLight();
+        dim.bakingRealSections.add(fineKey);
+        realBakePool.execute(() -> {
+            try {
+                byte[] data = DhImportData.encodeFeaturesSection(wrapper, dim.dimension, dim.profile,
+                        grid, neighbors, fineKey.sx(), fineKey.sz(), min, height, sky, () -> false);
+                server.execute(() -> {
+                    dim.bakingRealSections.remove(fineKey);
+                    if (data == null) return;
+                    try {
+                        dim.store.remove(fineKey);
+                        dim.store.put(fineKey, data);
+                        for (var state : dim.deliveries.values()) state.invalidate(fineKey);
+                        LabRuntime.LOG.info("DLOD_REAL_SECTION_SYNCED dim={} sec=6:{},{} bytes={}",
+                                dim.dimension, fineKey.sx(), fineKey.sz(), data.length);
+                    } catch (IOException failure) {
+                        LabRuntime.LOG.warn("DLOD_REAL_SECTION_COMMIT_FAILED dim={} sec=6:{},{}",
+                                dim.dimension, fineKey.sx(), fineKey.sz(), failure);
+                    }
+                });
+            } catch (Throwable failure) {
+                server.execute(() -> dim.bakingRealSections.remove(fineKey));
+                LabRuntime.LOG.warn("DLOD_REAL_SECTION_BAKE_FAILED dim={} sec=6:{},{}",
+                        dim.dimension, fineKey.sx(), fineKey.sz(), failure);
+            }
+        });
+    }
+
+    private int leasesFor(DimState dim, UUID owner) {
         int count = 0;
-        for (var lease : activeLeases.values()) if (lease.owner.equals(owner)) count++;
+        for (var lease : dim.activeLeases.values()) if (lease.owner.equals(owner)) count++;
         return count;
     }
 
-    private boolean reserveCapacity(SectionStore.Key key) {
-        int extraEntries = store.contains(key) ? 0 : 1;
-        int projected = store.size() + activeLeases.size() + extraEntries;
-        long projectedBytes = store.bytes() + (long) activeLeases.size() * Protocol.MAX_COMPRESSED;
-        return projected <= CACHE_ENTRIES && projectedBytes + Protocol.MAX_COMPRESSED <= CACHE_BYTES;
+    private boolean reserveCapacity(DimState dim, SectionStore.Key key) {
+        int extraEntries = dim.store.contains(key) ? 0 : 1;
+        int projected = dim.store.size() + dim.activeLeases.size() + extraEntries;
+        long projectedBytes = dim.store.bytes() + (long) dim.activeLeases.size() * Protocol.MAX_COMPRESSED;
+        return projected <= cacheEntries && projectedBytes + Protocol.MAX_COMPRESSED <= cacheBytes;
     }
 
-    private void dispatchNext(MinecraftServer server, List<ServerPlayer> workers, long time) {
+    private void dispatchNext(MinecraftServer server, DimState dim, List<ServerPlayer> workers, long time) {
         int count = workers.size();
-        int start = Math.floorMod(workerCursor++, count);
+        int start = Math.floorMod(dim.workerCursor++, count);
         for (int wi = 0; wi < count; wi++) {
             var owner = workers.get((start + wi) % count);
             if (!LabRuntime.ready.containsKey(owner.getUUID()) || server.getPlayerList().getPlayer(owner.getUUID()) != owner) continue;
-            var plan = workerPlans.getOrDefault(owner.getUUID(), WorkerPlan.NONE);
+            var plan = dim.workerPlans.getOrDefault(owner.getUUID(), WorkerPlan.NONE);
             if (!plan.surface && !plan.chunks) continue;
-            int inFlight = leasesFor(owner.getUUID());
-            while (inFlight < WORKER_WINDOW) {
-                var task = planner.next(t -> plan.accepts(t.step()) && !activeKeys.contains(t.key()), time);
+            int inFlight = leasesFor(dim, owner.getUUID());
+            while (inFlight < workerWindow) {
+                var task = dim.planner.next(t -> plan.accepts(t.step()) && !dim.activeKeys.contains(t.key()), time);
                 if (task == null) break;
-                if (store.step(task.key()) >= task.step()) {
-                    planner.complete(task);
+                if (dim.store.step(task.key()) >= task.step()) {
+                    dim.planner.complete(task);
                     continue;
                 }
-                if (!reserveCapacity(task.key())) {
-                    planner.release(task);
-                    if (cycles % 300 == 0) LabRuntime.LOG.warn("DLOD_BUDGET_PAUSED cache entry/byte limit; cached delivery remains enabled");
+                if (!reserveCapacity(dim, task.key())) {
+                    dim.planner.release(task);
+                    if (dim.cycles % 300 == 0) LabRuntime.LOG.warn("DLOD_BUDGET_PAUSED dim={} cache limit reached", dim.dimension);
                     return;
                 }
                 var lease = new Lease(UUID.randomUUID(), owner.getUUID(), task, time + 180000);
-                activeLeases.put(lease.token(), lease);
-                activeKeys.add(task.key());
+                dim.activeLeases.put(lease.token(), lease);
+                dim.activeKeys.add(task.key());
                 inFlight++;
                 String stageCode = task.step() == Protocol.STEP_SURFACE ? "S" : "C";
-                String spec = "sec:" + task.key().detail() + "," + task.key().sx() + "," + task.key().sz() + "," + stageCode;
-                send(owner, LabRuntime.TASK, lease.token(), spec, new byte[0]);
-                LabRuntime.LOG.info("DLOD_TASK {} {},{} sec={}:{},{} stage={} owner={} mode=dynamic",
+                String spec = "sec:" + dim.dimension + "," + task.key().detail() + "," + task.key().sx() + "," + task.key().sz() + "," + stageCode;
+                send(owner, dim.profile, LabRuntime.TASK, lease.token(), spec, new byte[0]);
+                LabRuntime.LOG.info("DLOD_TASK {} {},{} dim={} sec={}:{},{} stage={} owner={} mode=dynamic",
                         lease.token(), task.key().centerChunkX(), task.key().centerChunkZ(),
-                        task.key().detail(), task.key().sx(), task.key().sz(), stageCode, owner.getGameProfile().getName());
+                        dim.dimension, task.key().detail(), task.key().sx(), task.key().sz(), stageCode, owner.getGameProfile().getName());
             }
         }
     }
 
     void receive(LabRuntime.Wire wire, ServerPlayer player) {
+        String dimId = playerDims.get(player.getUUID());
+        if (dimId == null) return;
+        var dim = dims.get(dimId);
+        if (dim == null || !dim.profile.equals(wire.profile())) return;
+
         if (wire.kind() == LabRuntime.READY) {
-            if (!LabRuntime.ready.containsKey(player.getUUID()) && LabRuntime.ready.size() >= 8) return;
+            if (!LabRuntime.ready.containsKey(player.getUUID()) && LabRuntime.ready.size() >= 64) return;
             WorkerPlan plan = WorkerPlan.parse(wire.checksum());
             if (plan == null) return;
-            workerPlans.put(player.getUUID(), plan);
+            dim.workerPlans.put(player.getUUID(), plan);
             boolean isWorker = plan != WorkerPlan.NONE;
             Boolean previous = LabRuntime.ready.put(player.getUUID(), isWorker);
-            deliveries.computeIfAbsent(player.getUUID(), id -> new SectionDeliveryState(Math.min(262_144, CACHE_ENTRIES * 2), IMPORT_WINDOW));
-            for (var lease : List.copyOf(activeLeases.values())) {
+            dim.deliveries.computeIfAbsent(player.getUUID(), id -> new SectionDeliveryState(Math.min(262_144, cacheEntries * 2), importWindow));
+            for (var lease : List.copyOf(dim.activeLeases.values())) {
                 if (lease.owner.equals(player.getUUID()) && !plan.accepts(lease.task.step())) {
-                    cancelLease(player.getServer(), lease, false, "opted-out");
+                    cancelLease(player.getServer(), dim, lease, false, "opted-out");
                 }
             }
             LabRuntime.LOG.info(previous == null ? "DLOD_READY {} {}" : "DLOD_ROLE_UPDATED {} {}",
@@ -206,85 +370,84 @@ final class DynamicCoordinator {
             return;
         }
         if (wire.kind() == LabRuntime.ACK) {
-            var state = deliveries.get(player.getUUID());
+            var state = dim.deliveries.get(player.getUUID());
             if (state != null && state.acknowledge(wire.token(), wire.checksum())) {
                 LabRuntime.LOG.info("DLOD_CLIENT_ACK {} {}", player.getGameProfile().getName(), wire.checksum());
             }
             return;
         }
-        var lease = activeLeases.get(wire.token());
+        var lease = dim.activeLeases.get(wire.token());
         if (lease == null || !lease.owner.equals(player.getUUID())) return;
         if (wire.kind() == LabRuntime.FAIL) {
-            activeLeases.remove(lease.token());
-            activeKeys.remove(lease.task.key());
+            dim.activeLeases.remove(lease.token());
+            dim.activeKeys.remove(lease.task.key());
             var k = lease.task.key();
-            LabRuntime.LOG.warn("DLOD_WORKER_REPORTED_FAILURE sec={}:{},{} stage={} {}",
-                    k.detail(), k.sx(), k.sz(), lease.task.step() == Protocol.STEP_SURFACE ? "S" : "C", wire.checksum());
-            planner.defer(lease.task, now());
+            LabRuntime.LOG.warn("DLOD_WORKER_REPORTED_FAILURE dim={} sec={}:{},{} stage={} {}",
+                    dim.dimension, k.detail(), k.sx(), k.sz(), lease.task.step() == Protocol.STEP_SURFACE ? "S" : "C", wire.checksum());
+            dim.planner.defer(lease.task, now());
             return;
         }
         if (wire.kind() != LabRuntime.RESULT) return;
-        activeLeases.remove(lease.token());
-        activeKeys.remove(lease.task.key());
+        dim.activeLeases.remove(lease.token());
+        dim.activeKeys.remove(lease.task.key());
         try {
             var key = lease.task.key();
-            if (now() >= lease.deadline || !planner.wanted(key, lease.task.step())) {
-                cancelLeaseResult(lease);
+            if (now() >= lease.deadline || !dim.planner.wanted(key, lease.task.step())) {
+                cancelLeaseResult(dim, lease);
                 return;
             }
             if (!Protocol.digest(wire.data()).equals(wire.checksum())) throw new IllegalArgumentException("checksum");
-            var section = Protocol.decodeSection(wire.data());
-            if (section.sectionDetail() != key.detail() || section.sx() != key.sx() || section.sz() != key.sz()
+            var section = Protocol.decodeSection(wire.data(), dim.profile);
+            var level = player.serverLevel();
+            if (!section.dimension().equals(dim.dimension) || section.sectionDetail() != key.detail()
+                    || section.sx() != key.sx() || section.sz() != key.sz()
                     || section.quality() != lease.task.step()
-                    || section.minY() != player.getServer().overworld().getMinBuildHeight()
-                    || section.height() != player.getServer().overworld().getHeight()) {
+                    || section.minY() != level.getMinBuildHeight()
+                    || section.height() != level.getHeight()) {
                 throw new IllegalArgumentException("section metadata/step mismatch");
             }
             try {
-                store.put(key, wire.data());
-                planner.complete(lease.task);
-                if (section.quality() == Protocol.STEP_SURFACE) {
-                    acceptedSurface++;
-                } else {
-                    acceptedChunks++;
-                }
-                accepted++;
-                LabRuntime.LOG.info("DLOD_ACCEPTED {},{} sec={}:{},{} stage={} bytes={} mode=dynamic cached={}",
-                        key.centerChunkX(), key.centerChunkZ(), key.detail(), key.sx(), key.sz(),
-                        section.quality() == Protocol.STEP_SURFACE ? "S" : "C", wire.data().length, store.size());
+                dim.store.put(key, wire.data());
+                dim.planner.complete(lease.task);
+                if (section.quality() == Protocol.STEP_SURFACE) dim.acceptedSurface++;
+                else dim.acceptedChunks++;
+                dim.accepted++;
+                LabRuntime.LOG.info("DLOD_ACCEPTED {},{} dim={} sec={}:{},{} stage={} bytes={} mode=dynamic cached={}",
+                        key.centerChunkX(), key.centerChunkZ(), dim.dimension, key.detail(), key.sx(), key.sz(),
+                        section.quality() == Protocol.STEP_SURFACE ? "S" : "C", wire.data().length, dim.store.size());
             } catch (Exception failure) {
-                planner.defer(lease.task, now());
+                dim.planner.defer(lease.task, now());
                 LabRuntime.LOG.error("DLOD_COMMIT_FAILED", failure);
             }
         } catch (Exception error) {
-            planner.defer(lease.task, now());
+            dim.planner.defer(lease.task, now());
             LabRuntime.LOG.warn("DLOD_REJECTED {}", error.toString());
         }
     }
 
-    private void cancelLeaseResult(Lease lease) {
-        planner.defer(lease.task, now());
+    private void cancelLeaseResult(DimState dim, Lease lease) {
+        dim.planner.defer(lease.task, now());
         var k = lease.task.key();
-        LabRuntime.LOG.info("DLOD_CANCEL {} sec={}:{},{} reason=late-or-obsolete-result", lease.token(), k.detail(), k.sx(), k.sz());
+        LabRuntime.LOG.info("DLOD_CANCEL {} dim={} sec={}:{},{} reason=late-or-obsolete-result", lease.token(), dim.dimension, k.detail(), k.sx(), k.sz());
     }
 
-    private void cancelLease(MinecraftServer server, Lease lease, boolean cooldown, String reason) {
-        if (activeLeases.remove(lease.token()) == null) return;
-        activeKeys.remove(lease.task.key());
-        if (cooldown) planner.defer(lease.task, now()); else planner.release(lease.task);
+    private void cancelLease(MinecraftServer server, DimState dim, Lease lease, boolean cooldown, String reason) {
+        if (dim.activeLeases.remove(lease.token()) == null) return;
+        dim.activeKeys.remove(lease.task.key());
+        if (cooldown) dim.planner.defer(lease.task, now()); else dim.planner.release(lease.task);
         var player = server.getPlayerList().getPlayer(lease.owner);
-        if (player != null) send(player, LabRuntime.CANCEL, lease.token(), "", new byte[0]);
+        if (player != null) send(player, dim.profile, LabRuntime.CANCEL, lease.token(), "", new byte[0]);
         var k = lease.task.key();
-        LabRuntime.LOG.info("DLOD_CANCEL {} sec={}:{},{} reason={}", lease.token(), k.detail(), k.sx(), k.sz(), reason);
+        LabRuntime.LOG.info("DLOD_CANCEL {} dim={} sec={}:{},{} reason={}", lease.token(), dim.dimension, k.detail(), k.sx(), k.sz(), reason);
     }
 
-    private static boolean inRange(ServerPlayer player, SectionStore.Key key) {
-        if (player.level() != player.getServer().overworld()) return false;
+    private boolean inRange(ServerPlayer player, DimState dim, SectionStore.Key key) {
+        if (!player.serverLevel().dimension().location().toString().equals(dim.dimension)) return false;
         var center = player.chunkPosition();
-        return SectionPlanner.inRange(new DynamicPlanner.Focus(center.x, center.z), key, RADIUS);
+        return SectionPlanner.inRange(new DynamicPlanner.Focus(center.x, center.z), key, radius);
     }
 
-    private List<SectionStore.Key> nearestBatchFor(ServerPlayer player, SectionDeliveryState state, long time, int limit) {
+    private List<SectionStore.Key> nearestBatchFor(ServerPlayer player, DimState dim, SectionDeliveryState state, long time, int limit) {
         if (limit <= 0) return List.of();
         var center = player.chunkPosition();
         Comparator<SectionStore.Key> order = Comparator
@@ -297,9 +460,9 @@ final class DynamicCoordinator {
                 .thenComparingInt(SectionStore.Key::sx)
                 .thenComparingInt(SectionStore.Key::sz);
         var best = new PriorityQueue<SectionStore.Key>(limit + 1, order.reversed());
-        for (var k : store.keys()) {
-            byte step = store.step(k);
-            if (step < 0 || !inRange(player, k) || !state.eligible(k, step, time)) continue;
+        for (var k : dim.store.keys()) {
+            byte step = dim.store.step(k);
+            if (step < 0 || !inRange(player, dim, k) || !state.eligible(k, step, time)) continue;
             best.offer(k);
             if (best.size() > limit) best.poll();
         }
@@ -309,43 +472,43 @@ final class DynamicCoordinator {
         return sorted;
     }
 
-    private void pump(MinecraftServer server, List<ServerPlayer> players, long time) {
+    private void pump(DimState dim, List<ServerPlayer> players, long time) {
         if (players.isEmpty()) return;
         int total = players.size();
-        int start = Math.floorMod(cursor++, total);
+        int start = Math.floorMod(dim.cursor++, total);
         for (int count = 0; count < total; count++) {
             var player = players.get((start + count) % total);
-            var state = deliveries.get(player.getUUID());
+            var state = dim.deliveries.get(player.getUUID());
             if (state == null) continue;
-            state.cancelOutOfRange(k -> inRange(player, k));
+            state.cancelOutOfRange(k -> inRange(player, dim, k));
             int sent = 0;
             while (sent < 16) {
                 var retry = state.retry(time);
                 if (retry == null) break;
                 var key = retry.key();
                 try {
-                    byte[] data = store.get(key);
+                    byte[] data = dim.store.get(key);
                     if (data == null) { state.skip(key); continue; }
-                    send(player, LabRuntime.IMPORT, retry.token(), Protocol.digest(data), data);
+                    send(player, dim.profile, LabRuntime.IMPORT, retry.token(), Protocol.digest(data), data);
                     sent++;
                 } catch (Exception failure) { state.skip(key); LabRuntime.LOG.error("DLOD_CACHE_DELIVERY_FAILED", failure); }
             }
-            int remainingSlots = Math.min(16 - sent, IMPORT_WINDOW - state.inFlightCount());
+            int remainingSlots = Math.min(16 - sent, importWindow - state.inFlightCount());
             if (remainingSlots <= 0 || !state.hasSlot()) continue;
-            for (var key : nearestBatchFor(player, state, time, remainingSlots)) {
+            for (var key : nearestBatchFor(player, dim, state, time, remainingSlots)) {
                 if (!state.hasSlot()) break;
                 try {
-                    byte[] data = store.get(key);
+                    byte[] data = dim.store.get(key);
                     if (data == null) { state.skip(key); continue; }
-                    byte step = store.step(key);
+                    byte step = dim.store.step(key);
                     var delivery = state.begin(key, step, time);
-                    send(player, LabRuntime.IMPORT, delivery.token(), Protocol.digest(data), data);
+                    send(player, dim.profile, LabRuntime.IMPORT, delivery.token(), Protocol.digest(data), data);
                 } catch (Exception failure) { state.skip(key); LabRuntime.LOG.error("DLOD_CACHE_DELIVERY_FAILED", failure); }
             }
         }
     }
 
-    private static void send(ServerPlayer player, int kind, UUID token, String checksum, byte[] data) {
-        PacketDistributor.sendToPlayer(player, LabRuntime.message(kind, token, checksum, data));
+    private static void send(ServerPlayer player, String profile, int kind, UUID token, String checksum, byte[] data) {
+        PacketDistributor.sendToPlayer(player, LabRuntime.message(kind, token, profile, checksum, data));
     }
 }

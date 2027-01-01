@@ -61,7 +61,10 @@ final class SectionDeliveryState {
 
     boolean acknowledge(UUID token, String tag) {
         var p = inFlight.get(token);
-        if (p == null || !tag.equals("imported-sec:" + p.key.detail() + "," + p.key.sx() + "," + p.key.sz())) return false;
+        if (p == null) return false;
+        String v2 = "imported-sec:" + p.key.dimension() + "," + p.key.detail() + "," + p.key.sx() + "," + p.key.sz();
+        String v1 = "imported-sec:" + p.key.detail() + "," + p.key.sx() + "," + p.key.sz();
+        if (!tag.equals(v2) && !tag.equals(v1)) return false;
         inFlight.remove(token);
         inFlightKeys.remove(p.key);
         acknowledged.merge(p.key, p.step, (a, b) -> (byte) Math.max(a, b));
@@ -75,6 +78,14 @@ final class SectionDeliveryState {
         }
         acknowledged.put(key, Protocol.STEP_FEATURES);
         while (acknowledged.size() > limit) acknowledged.remove(acknowledged.keySet().iterator().next());
+    }
+
+    void invalidate(SectionStore.Key key) {
+        if (inFlightKeys.remove(key)) {
+            inFlight.values().removeIf(p -> p.key.equals(key));
+        }
+        acknowledged.remove(key);
+        cooldown.remove(key);
     }
 
     void cancelOutOfRange(Predicate<SectionStore.Key> inRange) {

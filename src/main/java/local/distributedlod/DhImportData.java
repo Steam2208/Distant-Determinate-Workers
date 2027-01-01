@@ -128,6 +128,11 @@ final class DhImportData {
     /** Generate and encode one entire 64x64-column section payload at sectionDetail (6..12) via DH rough generator. */
     static byte[] encodeRoughSectionPayload(ServerLevel level, IRoughGenerator roughGenerator, byte sectionDetail,
             int sx, int sz, BooleanSupplier cancelled) throws IOException {
+        return encodeRoughSectionPayload(level, roughGenerator, Protocol.DEFAULT_DIMENSION, Protocol.PROFILE, sectionDetail, sx, sz, cancelled);
+    }
+
+    static byte[] encodeRoughSectionPayload(ServerLevel level, IRoughGenerator roughGenerator, String dimension, String profile,
+            byte sectionDetail, int sx, int sz, BooleanSupplier cancelled) throws IOException {
         long section = DhSectionPos.encode(sectionDetail, sx, sz);
         byte dataDetail = (byte) (sectionDetail - 6);
         int minBlockX = DhSectionPos.getMinCornerBlockX(section);
@@ -148,14 +153,22 @@ final class DhImportData {
                     columns.add(extractRuns(source.mapping, source.getColumnAtRelPos(x, z), height));
                 }
             }
-            return Protocol.encodeSection(new Protocol.Section(sectionDetail, sx, sz, min, height, Protocol.STEP_SURFACE, List.copyOf(columns)));
+            return Protocol.encodeSection(
+                    new Protocol.Section(dimension, sectionDetail, sx, sz, min, height, Protocol.STEP_SURFACE, List.copyOf(columns)),
+                    profile);
         }
     }
+
     /** Generate and encode one full 4x4 chunk section (sectionDetail=6) from pre-lit ChunkWrappers into a single Protocol.Section. */
     static byte[] encodeFeaturesSection(ServerLevelWrapper_neoforge wrapper, ChunkWrapper_neoforge[][] grid,
             List<IChunkWrapper>[][] neighborLists, int sx, int sz, int min, int height, boolean hasSkyLight,
             BooleanSupplier cancelled) throws IOException {
-        long section = DhSectionPos.encode((byte) 6, sx, sz);
+        return encodeFeaturesSection(wrapper, Protocol.DEFAULT_DIMENSION, Protocol.PROFILE, grid, neighborLists, sx, sz, min, height, hasSkyLight, cancelled);
+    }
+
+    static byte[] encodeFeaturesSection(ServerLevelWrapper_neoforge wrapper, String dimension, String profile,
+            ChunkWrapper_neoforge[][] grid, List<IChunkWrapper>[][] neighborLists, int sx, int sz, int min, int height,
+            boolean hasSkyLight, BooleanSupplier cancelled) throws IOException {
         int maxSky = hasSkyLight ? 15 : 0;
         var columns = new ArrayList<List<Protocol.Run>>(Collections.nCopies(4096, List.of()));
         for (int cxOff = 0; cxOff < 4; cxOff++) for (int czOff = 0; czOff < 4; czOff++) {
@@ -170,7 +183,9 @@ final class DhImportData {
                 }
             }
         }
-        return Protocol.encodeSection(new Protocol.Section((byte) 6, sx, sz, min, height, Protocol.STEP_FEATURES, List.copyOf(columns)));
+        return Protocol.encodeSection(
+                new Protocol.Section(dimension, (byte) 6, sx, sz, min, height, Protocol.STEP_FEATURES, List.copyOf(columns)),
+                profile);
     }
     /** Generate and encode all 16 rough surface chunks (4x4 section sx,sz) in one DH rough generator pass. */
     static byte[][] encodeRoughSection(ServerLevel level, IRoughGenerator roughGenerator, int sx, int sz,

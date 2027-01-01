@@ -25,6 +25,12 @@ public final class ProtocolTest {
         var sec=new Protocol.Section((byte)10,1,-2,-64,384,Protocol.STEP_SURFACE,secCols);
         byte[] sA=Protocol.encodeSection(sec),sB=Protocol.encodeSection(sec);
         check(Arrays.equals(sA,sB));check(Protocol.isSection(sA));check(Protocol.decodeSection(sA).equals(sec));
+        String netherProfile=Protocol.profileFor(123456L,"minecraft:the_nether",0,256,"NoiseBasedChunkGenerator");
+        var netherSec=new Protocol.Section("minecraft:the_nether",(byte)8,-1,2,0,256,Protocol.STEP_SURFACE,
+                Collections.nCopies(4096,List.of(new Protocol.Run(128,256,0,15,"minecraft:air","minecraft:nether_wastes"),new Protocol.Run(0,128,0,0,"minecraft:netherrack","minecraft:nether_wastes"))));
+        byte[] netherBytes=Protocol.encodeSection(netherSec,netherProfile);
+        check(Protocol.isSection(netherBytes)&&Protocol.decodeSection(netherBytes,netherProfile).equals(netherSec));
+        try{Protocol.decodeSection(netherBytes,Protocol.PROFILE);throw new AssertionError();}catch(IOException expected){checks++;}
         try{Protocol.encodeSection(new Protocol.Section((byte)5,0,0,-64,384,Protocol.STEP_SURFACE,secCols));throw new AssertionError();}catch(IOException expected){checks++;}
         System.out.println("PROTOCOL_TEST_PASS checks="+checks+" encodedBytes="+a.length+" sectionBytes="+sA.length+" profile="+Protocol.PROFILE);
     }

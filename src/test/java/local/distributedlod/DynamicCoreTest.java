@@ -190,6 +190,19 @@ public final class DynamicCoreTest {
         check(secDelivery.acknowledge(pending.token(),"imported-sec:10,0,0"),"matching section ACK accepted");
         check(!secDelivery.isUnseen(coarse)&&!secDelivery.eligible(coarse,Protocol.STEP_SURFACE,1),"acked surface suppressed");
         check(secDelivery.eligible(coarse,Protocol.STEP_FEATURES,1),"features upgrade eligible");
+
+        String customProf=Protocol.profileFor(999L,"minecraft:the_end",0,256,"NoiseBasedChunkGenerator");
+        var endStore=new SectionStore(base.resolve("dim-store"),customProf,8,10_000_000);
+        var endKey=new SectionStore.Key("minecraft:the_end",(byte)7,2,-3);
+        byte[] endBytes=Protocol.encodeSection(new Protocol.Section("minecraft:the_end",(byte)7,2,-3,0,256,Protocol.STEP_SURFACE,
+                Collections.nCopies(4096,List.of(new Protocol.Run(64,256,0,15,"minecraft:air","minecraft:the_end"),new Protocol.Run(0,64,0,0,"minecraft:end_stone","minecraft:the_end")))),customProf);
+        endStore.put(endKey,endBytes);
+        check(endStore.contains(endKey)&&Arrays.equals(endStore.get(endKey),endBytes),"dimension/profile section store round-trip");
+        var endPlanner=new SectionPlanner("minecraft:the_end",128,24,1024,60000);
+        check(!endPlanner.wanted(new SectionStore.Key("minecraft:overworld",(byte)6,0,0),Protocol.STEP_SURFACE),"cross-dimension key rejected");
+        var endDelivery=new SectionDeliveryState(16,4);
+        var ep=endDelivery.begin(endKey,Protocol.STEP_SURFACE,0);
+        check(endDelivery.acknowledge(ep.token(),"imported-sec:minecraft:the_end,7,2,-3"),"dimension-qualified ACK accepted");
     }
     public static void main(String[] args) throws Exception {
         plannerTests();policyTests();deliveryTests();storeTests();sectionTests();
