@@ -35,9 +35,9 @@ final class DlodConfig {
         MAX_MEMORY_BYTES = common.comment("Maximum in-memory LRU cache bytes per dimension DB.")
                 .defineInRange("maxMemoryBytes", 256L * 1024 * 1024, (long) Protocol.MAX_COMPRESSED, 8_589_934_592L);
         WORKER_WINDOW = common.comment("Maximum parallel tasks leased to one contributing client (1..48).")
-                .defineInRange("workerWindow", 24, 1, 48);
+                .defineInRange("workerWindow", 8, 1, 48);
         IMPORT_WINDOW = common.comment("Maximum unacknowledged import packets in flight per client (1..128).")
-                .defineInRange("importWindow", 64, 1, 128);
+                .defineInRange("importWindow", 24, 1, 128);
         common.pop();
         COMMON_SPEC = common.build();
 
@@ -95,8 +95,8 @@ final class DlodConfig {
     static int maxCachedSections() { return intPropOr("dlod.maxCachedChunks", MAX_CACHED_SECTIONS, 8192, 1, 1_048_576); }
     static long maxCacheBytes() { return longPropOr("dlod.maxCacheBytes", MAX_CACHE_BYTES, 256L * 1024 * 1024, Protocol.MAX_COMPRESSED, 17_179_869_184L); }
     static long maxMemoryBytes() { return longPropOr("dlod.memoryCacheBytes", MAX_MEMORY_BYTES, 64L * 1024 * 1024, Protocol.MAX_COMPRESSED, 8_589_934_592L); }
-    static int workerWindow() { return intPropOr("dlod.workerWindow", WORKER_WINDOW, 24, 1, 48); }
-    static int importWindow() { return intPropOr("dlod.importWindow", IMPORT_WINDOW, 64, 1, 128); }
+    static int workerWindow() { return intPropOr("dlod.workerWindow", WORKER_WINDOW, 8, 1, 48); }
+    static int importWindow() { return intPropOr("dlod.importWindow", IMPORT_WINDOW, 24, 1, 128); }
 
     private DlodConfig() {}
 }

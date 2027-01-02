@@ -516,7 +516,7 @@ final class DynamicCoordinator {
             if (state == null) continue;
             state.cancelOutOfRange(k -> inRange(player, dim, k));
             int sent = 0;
-            while (sent < 16) {
+            while (sent < 6) {
                 var retry = state.retry(time);
                 if (retry == null) break;
                 var key = retry.key();
@@ -527,7 +527,7 @@ final class DynamicCoordinator {
                     sent++;
                 } catch (Exception failure) { state.skip(key); LabRuntime.LOG.error("DLOD_CACHE_DELIVERY_FAILED", failure); }
             }
-            int remainingSlots = Math.min(16 - sent, importWindow - state.inFlightCount());
+            int remainingSlots = Math.min(6 - sent, importWindow - state.inFlightCount());
             if (remainingSlots <= 0 || !state.hasSlot()) continue;
             for (var key : nearestBatchFor(player, dim, state, time, remainingSlots)) {
                 if (!state.hasSlot()) break;

@@ -259,7 +259,7 @@ final class ClientLocalGenerator {
 
     private byte[] generateOrigeonNether(byte detail, int sx, int sz, byte step, String profile, BooleanSupplier cancelled)
             throws IOException {
-        int baseStep = detail >= 9 ? 8 : (detail == 8 ? 4 : (detail == 7 ? 2 : 1));
+        int baseStep = detail >= 9 ? 8 : (detail == 8 ? 4 : ((detail == 7 || step == Protocol.STEP_SURFACE) ? 2 : 1));
         for (int yStep = baseStep; yStep <= 8; yStep *= 2) {
             try {
                 return encodeOrigeonNether(detail, sx, sz, step, profile, yStep, cancelled);
@@ -341,7 +341,7 @@ final class ClientLocalGenerator {
                     } else {
                         light = 0;
                     }
-                    if (curBlock != null && (curBlock != block || curLight != light || !curBiome.equals(biomeId))) {
+                    if (curBlock != null && (curBlock != block || curLight != light || curBiome != biomeId)) {
                         runs.add(new Protocol.Run(curStartRel, yAbs - minY, curLight, 0, curBlock, curBiome));
                         curBlock = block;
                         curBiome = biomeId;

@@ -15,10 +15,10 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 
 final class ClientHooks {
-    static final int MAX_WORKER_TASKS = 48;
+    static final int MAX_WORKER_TASKS = 16;
     static final int MAX_IMPORT_QUEUE = 512;
-    static final int MAX_CONCURRENT_IMPORTS = 8;
-    static final int MAX_LOCAL_FEATURE_SECTIONS = 3;
+    static final int MAX_CONCURRENT_IMPORTS = 2;
+    static final int MAX_LOCAL_FEATURE_SECTIONS = 2;
     static final boolean worker = LabRuntime.mode.contributing();
     static final Path mailbox = LabRuntime.mode.mailbox();
 
@@ -33,16 +33,22 @@ final class ClientHooks {
     static final Set<UUID> cancelledTokens = ConcurrentHashMap.newKeySet();
     private static final Semaphore localFeaturePermits = new Semaphore(MAX_LOCAL_FEATURE_SECTIONS);
     private static final AtomicInteger threadId = new AtomicInteger(1);
-    private static final ExecutorService importExecutor = Executors.newFixedThreadPool(4, r -> {
+    private static final ExecutorService decodeExecutor = Executors.newFixedThreadPool(2, r -> {
+        var t = new Thread(r, "dlod-client-decode-" + threadId.getAndIncrement());
+        t.setDaemon(true);
+        return t;
+    });
+    private static final ExecutorService importExecutor = Executors.newFixedThreadPool(2, r -> {
         var t = new Thread(r, "dlod-client-import-" + threadId.getAndIncrement());
         t.setDaemon(true);
         return t;
     });
     private static final ExecutorService localWorkerPool = Executors.newFixedThreadPool(
-            Math.max(2, Math.min(8, Math.max(2, Runtime.getRuntime().availableProcessors() * 2 / 3))),
+            Math.max(1, Math.min(3, Runtime.getRuntime().availableProcessors() / 2)),
             r -> {
                 var t = new Thread(r, "dlod-local-worker-" + threadId.getAndIncrement());
                 t.setDaemon(true);
+                t.setPriority(Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1));
                 return t;
             });
     private static final ScheduledExecutorService mailboxPoller = mailbox != null ? Executors.newSingleThreadScheduledExecutor(r -> {
@@ -199,38 +205,52 @@ final class ClientHooks {
             } else if (p.kind() == LabRuntime.CANCEL && worker) {
                 cancelTask(p.token());
             } else if (p.kind() == LabRuntime.IMPORT) {
+                final long expectedSession;
+                final String expectedProfile = activeProfile;
                 synchronized (imports) {
+                    expectedSession = session;
                     String prev = imported.get(p.token());
                     if (prev != null) {
-                        if (!Protocol.digest(p.data()).equals(p.checksum())) throw new IllegalArgumentException("duplicate checksum");
-                        PacketDistributor.sendToServer(LabRuntime.message(LabRuntime.ACK, p.token(), activeProfile, prev, new byte[0]));
+                        PacketDistributor.sendToServer(LabRuntime.message(LabRuntime.ACK, p.token(), expectedProfile, prev, new byte[0]));
                         return;
                     }
-                    if (queued.contains(p.token())) return;
-                    if (imports.size() >= MAX_IMPORT_QUEUE) throw new IllegalStateException("import queue limit");
-                }
-                if (!Protocol.digest(p.data()).equals(p.checksum())) throw new IllegalArgumentException("import checksum");
-                Protocol.Section secObj = null;
-                Protocol.Chunk chunkObj = null;
-                long dhSection;
-                if (Protocol.isSection(p.data())) {
-                    secObj = Protocol.decodeSection(p.data(), activeProfile);
-                    dhSection = DhSectionPos.encode(secObj.sectionDetail(), secObj.sx(), secObj.sz());
-                } else {
-                    chunkObj = Protocol.decode(p.data());
-                    dhSection = DhSectionPos.encode((byte) 6, Math.floorDiv(chunkObj.x(), 4), Math.floorDiv(chunkObj.z(), 4));
-                }
-                synchronized (imports) {
-                    String prev = imported.get(p.token());
-                    if (prev != null) {
-                        PacketDistributor.sendToServer(LabRuntime.message(LabRuntime.ACK, p.token(), activeProfile, prev, new byte[0]));
-                        return;
-                    }
-                    if (queued.contains(p.token())) return;
-                    if (imports.size() >= MAX_IMPORT_QUEUE) throw new IllegalStateException("import queue limit");
-                    imports.add(new QueuedImport(p.token(), p.checksum(), chunkObj, secObj, dhSection));
+                    if (queued.contains(p.token()) || imports.size() >= MAX_IMPORT_QUEUE) return;
                     queued.add(p.token());
                 }
+                decodeExecutor.execute(() -> {
+                    try {
+                        synchronized (imports) {
+                            if (expectedSession != session || !expectedProfile.equals(activeProfile)) {
+                                queued.remove(p.token());
+                                return;
+                            }
+                        }
+                        if (!Protocol.digest(p.data()).equals(p.checksum())) throw new IllegalArgumentException("import checksum");
+                        Protocol.Section secObj = null;
+                        Protocol.Chunk chunkObj = null;
+                        long dhSection;
+                        if (Protocol.isSection(p.data())) {
+                            secObj = Protocol.decodeSection(p.data(), expectedProfile);
+                            dhSection = DhSectionPos.encode(secObj.sectionDetail(), secObj.sx(), secObj.sz());
+                        } else {
+                            chunkObj = Protocol.decode(p.data());
+                            dhSection = DhSectionPos.encode((byte) 6, Math.floorDiv(chunkObj.x(), 4), Math.floorDiv(chunkObj.z(), 4));
+                        }
+                        synchronized (imports) {
+                            if (expectedSession != session || !expectedProfile.equals(activeProfile)
+                                    || imports.size() >= MAX_IMPORT_QUEUE) {
+                                queued.remove(p.token());
+                                return;
+                            }
+                            imports.add(new QueuedImport(p.token(), p.checksum(), chunkObj, secObj, dhSection));
+                        }
+                    } catch (Exception ex) {
+                        synchronized (imports) {
+                            queued.remove(p.token());
+                        }
+                        LabRuntime.LOG.error("DLOD_CLIENT_IMPORT_DECODE_FAILED", ex);
+                    }
+                });
             }
         } catch (Exception e) {
             LabRuntime.LOG.error("DLOD_CLIENT_RECEIVE_FAILED", e);
