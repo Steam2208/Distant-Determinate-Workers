@@ -367,7 +367,7 @@ final class ClientLocalGenerator {
                 }
                 int colTopRel = Math.max(bedrockRelTop, colTopAbs - minY);
                 boolean placedFungus = false;
-                if (detail <= 8 && lastSolidBlock != null && lastSolidTopAbs >= -32
+                if (detail <= 9 && lastSolidBlock != null && lastSolidTopAbs >= -32
                         && (colTopRel - lastSolidTopRel) <= yStep + 2
                         && (lastSolidBlock == origeonNether.crimsonNylium || lastSolidBlock == origeonNether.warpedNylium)) {
                     var treeSpec = lastSolidBlock == origeonNether.crimsonNylium

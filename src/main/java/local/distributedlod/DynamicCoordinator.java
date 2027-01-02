@@ -504,12 +504,19 @@ final class DynamicCoordinator {
         return dx <= radius && dz <= radius;
     }
 
+    private static int deliveryTier(SectionStore.Key k, SectionDeliveryState state, int cx, int cz) {
+        if (!state.isUnseen(k)) return 3;
+        if (k.detail() >= 7) return 1;
+        long dx = (long) k.centerChunkX() - cx, dz = (long) k.centerChunkZ() - cz;
+        return (dx * dx + dz * dz <= 32L * 32L) ? 0 : 2;
+    }
+
     private List<SectionStore.Key> nearestBatchFor(ServerPlayer player, DimState dim, SectionDeliveryState state, long time, int limit) {
         if (limit <= 0 || !player.serverLevel().dimension().location().toString().equals(dim.dimension)) return List.of();
         var center = player.chunkPosition();
         int cx = center.x, cz = center.z;
         Comparator<SectionStore.Key> order = Comparator
-                .<SectionStore.Key>comparingInt(k -> state.isUnseen(k) ? 0 : 1)
+                .<SectionStore.Key>comparingInt(k -> deliveryTier(k, state, cx, cz))
                 .thenComparingInt(SectionStore.Key::detail)
                 .thenComparingLong(k -> {
                     long dx = (long) k.centerChunkX() - cx, dz = (long) k.centerChunkZ() - cz;
@@ -540,7 +547,7 @@ final class DynamicCoordinator {
             if (state == null) continue;
             state.cancelOutOfRange(k -> inRange(player, dim, k));
             int sent = 0;
-            while (sent < 6) {
+            while (sent < 12) {
                 var retry = state.retry(time);
                 if (retry == null) break;
                 var key = retry.key();
@@ -552,7 +559,7 @@ final class DynamicCoordinator {
                     sent++;
                 } catch (Exception failure) { state.skip(key); LabRuntime.LOG.error("DLOD_CACHE_DELIVERY_FAILED", failure); }
             }
-            int remainingSlots = Math.min(6 - sent, importWindow - state.inFlightCount());
+            int remainingSlots = Math.min(12 - sent, importWindow - state.inFlightCount());
             if (remainingSlots <= 0 || !state.hasSlot()) continue;
             var center = player.chunkPosition();
             var memo = dim.scanMemos.get(player.getUUID());
