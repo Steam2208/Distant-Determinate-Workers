@@ -5,7 +5,8 @@ license="MIT"
 modId="distributedlod"
 version="0.2.0"
 displayName="Distributed LOD Prototype"
-description='''Local trusted-worker experiment. Not for public servers.'''
+logoFile="assets/distributedlod/icon.png"
+description='''Distributed client-side LOD generation and shared SQLite caching coordinator for Distant Horizons 3.5.0.'''
 [[dependencies.distributedlod]]
 modId="neoforge"
 type="required"

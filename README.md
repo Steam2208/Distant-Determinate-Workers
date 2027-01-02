@@ -1,70 +1,107 @@
-# Distributed LOD prototype
+<p align="center">
+  <img src="src/main/resources/assets/distributedlod/icon.svg" width="96" height="96" alt="Distant Determinate Workers Icon"/>
+</p>
 
-Local trusted-worker experiment for Minecraft 1.21.1 / NeoForge 21.1.264 / DH 3.5.0.
+<h1 align="center">Distant Determinate Workers (<code>distributedlod</code>)</h1>
 
-**Fresh checkout:** see [DEVELOPMENT.md](DEVELOPMENT.md) for Java/Gradle requirements,
-where to place the separately obtained DH JAR, and how to explicitly select the
-0.2.0 interactive launcher. Source and documentation only; worlds, dependencies and local build
-evidence are intentionally excluded from Git. Project code is MIT-licensed.
+<p align="center">
+  Distributed, deterministic client-side LOD generation and shared SQLite cache coordination for <strong>Distant Horizons 3.5.0</strong> on <strong>Minecraft 1.21.1 / NeoForge 21.1.264+</strong>.
+</p>
 
-The original game instance, mods and saves are not modified. All generated worlds live under `lab/`.
+---
 
-## Current source iteration: 0.2.0 — dynamic lab, inactive by default
+## Overview
 
-See [the 0.2.0 report](ITERATION_02_RU.md) for dynamic planning, cache/delivery limits and remaining gaps. A packaged four-process 0.2.0 game run confirmed live exchange and four fresh imports after viewer movement; **large vertical terrain walls remain visible and unresolved**. Results and limitations are in [the dynamic interactive report](DYNAMIC_LAB_RU.md). Use `tools/run_interactive.py --version 0.2.0` to explicitly select the dynamic lab; the default is still historical 0.1.2, whose run is recorded in [the earlier interactive report](INTERACTIVE_LAB_RU.md). The historical commands below are not a fresh 0.2.0 integration fixture.
+In standard multiplayer setups, Distant Horizons (DH) either forces the server to generate terrain for distant LODs or requires every player to explore areas on their own.
 
-## Historical iteration: 0.1.1 — inactive by default
+**Distant Determinate Workers** turns the dedicated server into a **lightweight conductor and shared LOD database**, while **connected clients deterministically compute LOD sections on their own CPUs** and share the results with everyone else in the same dimension:
 
-The mod entry point now leaves experimental behavior disabled unless explicitly opted into a disposable lab. Without activation it registers no lab payload handlers or game-event listeners, schedules no lab work, and makes no lab DH-setting overrides. DH itself still operates normally; this is not a claim that Minecraft/DH perform no writes.
+- **Zero server chunk generation for LODs:** On startup, the dedicated server forces DH to `generatorPlan = DISABLED` and `savedLodsOnly = true` and never generates world chunks to feed LODs.
+- **Deterministic client workers:** Clients receive a dimension's world-generation bundle and profile hash (`HELLO`), compute `4096`-column DH sections locally in an isolated generator context, and upload compressed payloads to the server.
+- **Shared bounded SQLite cache:** The server stores validated sections per dimension in a single WAL-mode SQLite file (`world/dlod-cache/sections-<profile>.sqlite`) and streams missing/upgraded sections (`IMPORT`) to nearby players.
+- **Multi-dimension isolation:** Overworld, Nether, End, and custom/modded dimensions each maintain an independent coordinator state, planner, and SQLite database, switching cleanly across portals and respawns.
+- **Live block-edit sync:** Block breaks, placements, and explosions mark `detail=6` sections dirty and rebake them in the background from loaded server chunks without wiping surrounding cached LODs.
 
-Activation requires **all** of the following:
+---
 
-- JVM properties `-Ddlod.lab=true` and `-Ddlod.role=coordinator|worker|client` (choose one role).
-- The matching distribution: `client` on a graphical client; `coordinator`/`worker` on a dedicated server.
-- A regular, non-symlink `dlod-lab.marker` in the game directory, containing exactly `distributed-lod-lab-v1:<role>` apart from surrounding whitespace, at most 128 bytes.
-- For the headless worker and a contributing client: `-Ddlod.mailbox=<stand>/mailbox`, a normalized lexical sibling path to the game directory. A contributing client additionally requires `-Ddlod.worker=true`.
+## Requirements
 
-`tools/prepare_lab.py` creates the role-specific markers without replacing existing conflicting markers; development run configurations explicitly supply the properties. The marker prevents accidental activation, **not malicious use**, and does not establish that a world is disposable. Enabled lab behavior still enforces the fixed seed, overrides DH settings, and teleports coordinator players.
+- **Minecraft:** `1.21.1`
+- **Mod Loader:** NeoForge `21.1.264+`
+- **Required Dependency (server & clients):** Distant Horizons `3.5.0`
+- **Optional Terrain Compatibility:** Includes an optional Mixin (`OrigeonLandmarkMixin`) and Nether bridge for Origeon (`1.6.0+1.21.1`).
 
-Build checks passed (26 activation, 9 protocol, 5 DH merge checks). Real development dedicated-server smoke runs passed both inactive and explicit-coordinator modes. **Packaged-JAR production-server tests subsequently passed** inactive, coordinator, and headless-worker modes; the worker generated one real chunk. See [the packaged installation report](PACKAGED_TEST_RU.md). All owned test servers shut down cleanly. The four-JVM batch below belongs to **0.1.0**, not a rerun on 0.1.1. Graphical-client installation and the complete packaged client/server flow remain untested. Inactive mode is not a guarantee of network/mod-list interoperability with an active lab or an unmodified server.
+> **Trust Model:** Designed for trusted multiplayer servers and friend groups. Uploaded section payloads are verified for SHA-256 integrity, profile/dimension match, coordinates, height bounds, and compression limits, rather than re-simulating terrain on the server.
 
-See [the 0.1.1 iteration report](ITERATION_01_RU.md) for evidence and remaining limits. Keep the artifact out of the main game instance; this is still an experimental project.
+---
 
-## Intended first experiment
+## How It Works
 
-- One coordinator server bound to loopback.
-- Client A receives an explicit task and hands it to a separate headless worker JVM via a local mailbox.
-- The worker generates real vanilla chunks with the test seed, returns compact column data.
-- Client A uploads the result through Minecraft networking; coordinator caches and forwards it.
-- Client B imports preliminary columns into DH.
+1. **Coarse-to-Fine Horizon Planning (`SectionPlanner`):**
+   - Builds `STEP_SURFACE` (`S`) rings outward from each player across DH detail levels:
+     - `detail=6` (`4x4` chunks) up to `24` chunks
+     - `detail=7` (`8x8` chunks) up to `64` chunks
+     - `detail=8` (`16x16` chunks) up to `128` chunks
+     - `detail=9` (`32x32` chunks) up to `256` chunks
+     - `detail=10` (`64x64` chunks) up to `radiusChunks` (default `512`)
+   - Prioritizes near-player sections and coarse horizon details (`detail 7..10`) first on delivery so the distant horizon fills quickly, then upgrades `detail=6` sections to `STEP_FEATURES` (`C`) within `featuresRadiusChunks`.
+2. **Spyglass Refinement (`ZOOM`):**
+   - When zooming in with a spyglass (`CameraZoom`), the client notifies the server of the target chunk coordinates so `detail 9 -> 7` `STEP_SURFACE` sections along that line of sight are prioritized.
+3. **Viewer / Worker Opt-Out (No Extra UI):**
+   - Controlled directly through Distant Horizons' **Distant Generator Plan** option in-game:
+     - `DISABLED` &rarr; **`viewer`** (receives LODs from the server, contributes nothing)
+     - `SURFACE_ONLY` &rarr; **`worker:surface`** (generates `STEP_SURFACE` tasks only)
+     - `CHUNKS_ONLY` &rarr; **`worker:chunks`** (generates `STEP_FEATURES` tasks only)
+     - `SURFACE_THEN_CHUNKS` &rarr; **`worker:both`** (contributes both stages)
+   - Clients can also disable contribution persistently via `allowContribution = false` in `config/dlod-client.toml`.
 
-This intentionally uses **four JVMs**: server, two clients, one isolated generation worker. It is not yet a general modpack-compatible worker launcher.
+---
 
-Security scope: local loopback, trusted clients, disposable test worlds. No public deployment. Profile hashing identifies this experiment only, not arbitrary modpack compatibility or client integrity.
+## Configuration
 
-## Integration findings
+### Common / Server (`config/dlod-common.toml`)
 
-- Public `overwriteChunkDataAsync` accepts native Minecraft chunk objects, not arbitrary `DhApiChunk`.
-- DH internal `FullDataSourceV2.setApiDataPointColumn` and `IDhLevel.updateDataSourcesAsync` offer a potential compact-data import path.
-- Same-detail merge compares world-generation steps per column. Preliminary data must use a lower step than real-world light-complete data. This is an experimental adapter, not a proven general provenance system.
-- Parent aggregation, invalidation, server restarts and modded-world behavior remain unverified. The local same-detail real-chunk precedence test and preliminary-data client restart test passed; see `TEST_RESULTS.md`.
+| Key | Default | Range | Description |
+| --- | --- | --- | --- |
+| `coordinator.enabled` | `true` | `true` / `false` | Enables distributed LOD coordination on dedicated servers. |
+| `coordinator.radiusChunks` | `512` | `16..512` | Maximum LOD render/scheduling chunk radius synced to clients. |
+| `coordinator.featuresRadiusChunks` | `512` | `4..512` | Radius for upgrading `detail=6` sections from `SURFACE` to `FEATURES`. Lowering to `64` or `128` prevents clients from spending long background CPU time on far `detail=6` features after the `512`-chunk horizon is visible. |
+| `coordinator.maxCachedSections` | `524288` | `64..1048576` | Maximum cached sections per dimension SQLite DB. |
+| `coordinator.maxCacheBytes` | `4294967296` (4 GiB) | `2 MiB..16 GiB` | Maximum disk cache size per dimension DB. |
+| `coordinator.maxMemoryBytes` | `268435456` (256 MiB) | `2 MiB..8 GiB` | Maximum in-memory LRU cache per dimension DB. |
+| `coordinator.workerWindow` | `8` | `1..48` | Max parallel generation tasks leased to one contributing client. |
+| `coordinator.importWindow` | `24` | `1..128` | Max unacknowledged `IMPORT` packets in flight per client. |
 
-## Verified local run
+### Client (`config/dlod-client.toml`)
 
-The four-JVM lab completed a batch of 16 chunks: 16 coordinator acceptances, 16 imports on each client, 32 ACKs. A live gold-platform edit replaced preliminary SURFACE columns with real LIGHT columns; replaying the old preliminary payload did not remove the sampled gold block or downgrade any of the 256 columns. Screenshots were opened and inspected. All four test processes were shut down gracefully.
+| Key | Default | Description |
+| --- | --- | --- |
+| `worker.allowContribution` | `true` | Allows the client to accept worker tasks when DH's Distant Generator Plan is enabled. |
 
-See `TEST_RESULTS.md` for exact historical evidence, resource snapshots, startup fixes and important limits. That batch used development class directories. The subsequent packaged-JAR production-server tests are recorded separately in `PACKAGED_TEST_RU.md`.
+---
 
-## Development launch
+## Performance Notes
 
-`prepare.ps1` builds the project, exports resolved runtime manifests with `writeLaunchManifests`, then invokes `tools/prepare_lab.py` with Python `-I` to prepare directories and role markers. It stops on build failure and does not pass the EULA-acceptance flag. On this machine, Windows blocked direct `.ps1` execution by policy; the wrapper was syntax-checked only and the policy was not changed. The Gradle/Python preparation steps are independently usable; do not disable security policy just to run this wrapper.
+- **Running multiple clients on one PC:** If you run two Minecraft clients on the same machine in the same dimension, keep Distant Horizons' `numberOfThreads` around `2–3` (or switch the second client to `Distant Generator Plan = DISABLED`), since both clients otherwise run full DH thread pools plus `dlod-local-worker` threads while importing double the section stream.
+- **Reducing sustained background CPU:** After the `512`-chunk surface horizon completes, clients continue processing `detail=6` `STEP_FEATURES` out to `featuresRadiusChunks` (`512` chunks covers up to ~`66,000` sections per dimension). Setting `featuresRadiusChunks = 64` or `128` reduces `FEATURES` work by 15x–60x while keeping distant rings rendered via `detail 7..10`.
 
-`writeLaunchManifests` exports ModDev's resolved runtime classpath. After building and preparing the lab, `python -I tools/run_process.py coordinator` (or `worker`, `clientA`, `clientB`) launches each role directly without holding a Gradle project lock. Run paths relative to this project folder. EULA is not accepted by the launcher.
+---
 
-The existing `lab/` is retained as test evidence and contains a completed batch, generated worlds, a real control edit and an existing cache. **It is not a fresh or automatically reusable test fixture.** Preserve it; do not expect the single-batch coordinator to resume or repeat the same tasks on restart. The priority-test driver is likewise a one-shot harness tied to the recorded viewer restarts, not a general test runner.
+## Building & Testing
 
-## Not implemented as production features
+Requirements: **JDK 21** and **Gradle 8.14.3** on `PATH` (no Gradle wrapper is committed).
 
-Canaries, quorum, comprehensive manifests, dynamic worker scheduling, epochs/migrations, durable real-world provenance, portable worker packaging and resource adaptation remain out of scope for the first spike.
+1. Place `DistantHorizons-3.5.0-1.21.1-fabric-neoforge.jar` in `../mods/` relative to the repository root (or update `dhJar` in [build.gradle](build.gradle)).
+2. Build the mod JAR and run all automated verification suites:
 
-Never use the worker's world directory as the coordinator world. Do not copy real saves into the lab.
+```powershell
+gradle build check
+```
+
+`check` runs the six offline Java test suites (`protocolTest`, `dhMergeTest`, `activationTest`, `labCacheTest`, `dynamicCoreTest`, `dhImportTest`). Built artifacts are written to `build/libs/`.
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).
