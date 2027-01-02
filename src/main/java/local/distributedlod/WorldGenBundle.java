@@ -59,7 +59,7 @@ final class WorldGenBundle {
             root.putLong("seed", level.getSeed());
             root.putInt("minY", level.getMinBuildHeight());
             root.putInt("height", level.getHeight());
-            root.putInt("seaLevel", level.getSeaLevel());
+            root.putInt("seaLevel", level.getChunkSource().getGenerator().getSeaLevel());
             root.putBoolean("sky", level.dimensionType().hasSkyLight());
 
             Tag genTag = ChunkGenerator.CODEC.encodeStart(ops, level.getChunkSource().getGenerator()).getOrThrow();

@@ -79,6 +79,7 @@ final class ClientLocalGenerator {
     private final int minY;
     private final int height;
     private final int seaLevel;
+    private final String defaultFluid;
     private final boolean hasSkyLight;
     private final ChunkGenerator generator;
     private final RandomState randomState;
@@ -100,7 +101,9 @@ final class ClientLocalGenerator {
         this.seed = payload.seed();
         this.minY = payload.minY();
         this.height = payload.height();
-        this.seaLevel = payload.seaLevel();
+        this.seaLevel = (generator instanceof NoiseBasedChunkGenerator nbcg)
+                ? nbcg.generatorSettings().value().seaLevel()
+                : generator.getSeaLevel();
         this.hasSkyLight = payload.hasSkyLight();
         this.generator = generator;
         this.randomState = randomState;
@@ -122,6 +125,10 @@ final class ClientLocalGenerator {
         };
         this.worldGenCtx = new WorldGenerationContext(generator, heightAccessor);
         this.dhWrapper = ClientLevelWrapper_neoforge.getWrapper(level);
+        this.defaultFluid = (generator instanceof NoiseBasedChunkGenerator nbcg)
+                ? serializeBlock(nbcg.generatorSettings().value().defaultFluid())
+                : (dimension.equals("minecraft:the_end") ? "minecraft:air"
+                : dimension.equals("minecraft:the_nether") ? "minecraft:lava" : "minecraft:water");
         this.threadSurfaceDensity = (generator instanceof NoiseBasedChunkGenerator)
                 ? ThreadLocal.withInitial(() -> buildCachedDensity(randomState.router().finalDensity()))
                 : null;
@@ -253,10 +260,12 @@ final class ClientLocalGenerator {
 
     private int sampleSurfaceHeight(int x, int z) {
         if (threadSurfaceDensity == null) {
-            return generator.getBaseHeight(x, z, Heightmap.Types.OCEAN_FLOOR_WG, heightAccessor, randomState);
+            int base = generator.getBaseHeight(x, z, Heightmap.Types.OCEAN_FLOOR_WG, heightAccessor, randomState);
+            return base <= minY ? Integer.MIN_VALUE : base;
         }
         DensityFunction density = threadSurfaceDensity.get();
-        int topStart = Math.min(minY + height - 1, dimension.equals("minecraft:the_nether") ? 120 : 256);
+        int topStart = Math.min(minY + height - 1, dimension.equals("minecraft:the_nether") ? 120
+                : dimension.equals("minecraft:the_end") ? 128 : 256);
         int midThreshold = Math.min(topStart, 136);
         for (int y = topStart; y > midThreshold; y -= 6) {
             if (density.compute(new DensityFunction.SinglePointContext(x, y, z)) > 0.0) {
@@ -270,7 +279,26 @@ final class ClientLocalGenerator {
                 return refineSolidTop(y, hi, testY -> density.compute(new DensityFunction.SinglePointContext(x, testY, z)) > 0.0);
             }
         }
-        return minY + 1;
+        return Integer.MIN_VALUE;
+    }
+
+    private int sampleIslandBottom(int x, int z, int topAbs) {
+        if (threadSurfaceDensity == null || !dimension.equals("minecraft:the_end")) return minY;
+        DensityFunction density = threadSurfaceDensity.get();
+        if (density.compute(new DensityFunction.SinglePointContext(x, minY, z)) > 0.0) return minY;
+        int limit = Math.max(minY, topAbs - 1);
+        for (int y = minY + 4; y <= limit; y += 4) {
+            if (density.compute(new DensityFunction.SinglePointContext(x, y, z)) > 0.0) {
+                int lo = Math.max(minY, y - 4), hi = y;
+                while (lo < hi) {
+                    int mid = lo + ((hi - lo) >> 1);
+                    if (density.compute(new DensityFunction.SinglePointContext(x, mid, z)) > 0.0) hi = mid;
+                    else lo = mid + 1;
+                }
+                return lo;
+            }
+        }
+        return Math.max(minY, topAbs - 1);
     }
 
     private byte[] generateRough(byte detail, int sx, int sz, String profile, BooleanSupplier cancelled) throws IOException {
@@ -279,8 +307,8 @@ final class ClientLocalGenerator {
         int originZ = sz << detail;
         int halfStride = stride >> 1;
         int relSea = Math.max(0, Math.min(height, seaLevel - minY));
+        boolean hasFluidOcean = !defaultFluid.equals("minecraft:air") && relSea > 0;
         int maxSky = hasSkyLight ? 15 : 0;
-        String defaultFluid = dimension.equals("minecraft:the_nether") ? "minecraft:lava" : "minecraft:water";
         Climate.Sampler sampler = threadSampler.get();
         var biomeCache = new HashMap<Long, String>(512);
         var biomeSource = generator.getBiomeSource();
@@ -292,13 +320,28 @@ final class ClientLocalGenerator {
             for (int z = 0; z < 64; z++) {
                 int sampleZ = originZ + z * stride + halfStride;
                 int topAbs = sampleSurfaceHeight(sampleX, sampleZ);
-                int surfaceY = Math.max(1, Math.min(height, topAbs - minY));
-                int qy = QuartPos.fromBlock(topAbs);
+                int qy = QuartPos.fromBlock(topAbs == Integer.MIN_VALUE ? seaLevel : topAbs);
                 int qz = QuartPos.fromBlock(sampleZ);
                 long qKey = (((long) qx & 0x3FFFFFFL) << 38) | (((long) qz & 0x3FFFFFFL) << 12) | (qy & 0xFFFL);
                 String biomeId = biomeCache.computeIfAbsent(qKey, ignored -> biomeSource
                         .getNoiseBiome(qx, qy, qz, sampler)
                         .unwrapKey().map(k -> k.location().toString()).orElse("minecraft:plains"));
+                if (topAbs == Integer.MIN_VALUE) {
+                    if (!hasFluidOcean) {
+                        columns.add(List.of(new Protocol.Run(0, height, 0, maxSky, "minecraft:air", biomeId)));
+                    } else {
+                        var voidRuns = new ArrayList<Protocol.Run>(2);
+                        if (relSea < height) voidRuns.add(new Protocol.Run(relSea, height, 0, maxSky, "minecraft:air", biomeId));
+                        voidRuns.add(new Protocol.Run(0, relSea, dimension.equals("minecraft:the_nether") ? 15 : 0,
+                                maxSky, defaultFluid, biomeId));
+                        columns.add(List.copyOf(voidRuns));
+                    }
+                    continue;
+                }
+                int surfaceY = Math.max(1, Math.min(height, topAbs - minY));
+                int bottomY = dimension.equals("minecraft:the_end")
+                        ? Math.max(0, Math.min(surfaceY - 1, sampleIslandBottom(sampleX, sampleZ, topAbs) - minY))
+                        : 0;
                 String topBlock = surfaceBlockFor(biomeId, topAbs, seaLevel, dimension);
                 String deepBlock = dimension.equals("minecraft:the_nether") ? "minecraft:netherrack"
                         : dimension.equals("minecraft:the_end") ? "minecraft:end_stone"
@@ -306,7 +349,7 @@ final class ClientLocalGenerator {
 
                 var runs = new ArrayList<Protocol.Run>(6);
                 CanopySample canopy = null;
-                if (surfaceY >= relSea && topAbs >= seaLevel
+                if (hasFluidOcean && surfaceY >= relSea && topAbs >= seaLevel
                         && !topBlock.equals("minecraft:stone")
                         && !topBlock.equals("minecraft:sand")
                         && !topBlock.equals("minecraft:terracotta")) {
@@ -325,22 +368,26 @@ final class ClientLocalGenerator {
                                 canopy.trunk ? canopy.logBlock : "minecraft:air", biomeId));
                     }
                     int topSky = Math.max(0, maxSky - 3);
-                    int topLayerBottom = Math.max(0, surfaceY - Math.min(4, surfaceY));
+                    int topLayerBottom = Math.max(bottomY, surfaceY - Math.min(4, surfaceY - bottomY));
                     if (surfaceY > topLayerBottom) {
                         runs.add(new Protocol.Run(topLayerBottom, surfaceY, 0, topSky, topBlock, biomeId));
                     }
-                    if (topLayerBottom > 0) runs.add(new Protocol.Run(0, topLayerBottom, 0, 0, deepBlock, biomeId));
+                    if (topLayerBottom > bottomY) runs.add(new Protocol.Run(bottomY, topLayerBottom, 0, 0, deepBlock, biomeId));
+                    if (bottomY > 0) runs.add(new Protocol.Run(0, bottomY, 0, 0, "minecraft:air", biomeId));
                 } else {
-                    int airBottom = Math.max(surfaceY, relSea);
+                    int airBottom = hasFluidOcean ? Math.max(surfaceY, relSea) : surfaceY;
                     if (airBottom < height) runs.add(new Protocol.Run(airBottom, height, 0, maxSky, "minecraft:air", biomeId));
-                    if (surfaceY < relSea) runs.add(new Protocol.Run(surfaceY, relSea, dimension.equals("minecraft:the_nether") ? 15 : 0,
-                            maxSky, defaultFluid, biomeId));
-                    int topSky = surfaceY < relSea ? Math.max(0, maxSky - 4) : maxSky;
-                    int topLayerBottom = Math.max(0, surfaceY - Math.min(4, surfaceY));
+                    if (hasFluidOcean && surfaceY < relSea) {
+                        runs.add(new Protocol.Run(surfaceY, relSea, dimension.equals("minecraft:the_nether") ? 15 : 0,
+                                maxSky, defaultFluid, biomeId));
+                    }
+                    int topSky = (hasFluidOcean && surfaceY < relSea) ? Math.max(0, maxSky - 4) : maxSky;
+                    int topLayerBottom = Math.max(bottomY, surfaceY - Math.min(4, surfaceY - bottomY));
                     if (surfaceY > topLayerBottom) {
                         runs.add(new Protocol.Run(topLayerBottom, surfaceY, 0, topSky, topBlock, biomeId));
                     }
-                    if (topLayerBottom > 0) runs.add(new Protocol.Run(0, topLayerBottom, 0, 0, deepBlock, biomeId));
+                    if (topLayerBottom > bottomY) runs.add(new Protocol.Run(bottomY, topLayerBottom, 0, 0, deepBlock, biomeId));
+                    if (bottomY > 0) runs.add(new Protocol.Run(0, bottomY, 0, 0, "minecraft:air", biomeId));
                 }
                 columns.add(List.copyOf(runs));
             }
