@@ -259,6 +259,19 @@ final class ClientLocalGenerator {
 
     private byte[] generateOrigeonNether(byte detail, int sx, int sz, byte step, String profile, BooleanSupplier cancelled)
             throws IOException {
+        int baseStep = detail >= 9 ? 8 : (detail == 8 ? 4 : (detail == 7 ? 2 : 1));
+        for (int yStep = baseStep; yStep <= 8; yStep *= 2) {
+            try {
+                return encodeOrigeonNether(detail, sx, sz, step, profile, yStep, cancelled);
+            } catch (IOException sizeOrEncodeError) {
+                if (cancelled.getAsBoolean() || yStep >= 8) throw sizeOrEncodeError;
+            }
+        }
+        throw new IOException("origeon nether encode overflow");
+    }
+
+    private byte[] encodeOrigeonNether(byte detail, int sx, int sz, byte step, String profile, int yStep,
+            BooleanSupplier cancelled) throws IOException {
         int stride = 1 << (detail - 6);
         int originX = sx << detail;
         int originZ = sz << detail;
@@ -279,7 +292,6 @@ final class ClientLocalGenerator {
                 }
                 int colTopAbs = Math.min(maxAbs, Math.max(-31, origeonNether.columnTop(wx, wz)));
                 int[] glow = origeonNether.glowRange(wx, wz);
-                int yStep = detail >= 9 ? 4 : (detail >= 7 ? 2 : 1);
                 String curBlock = null;
                 String curBiome = OrigeonNetherBridge.WASTES_ID;
                 int curStartRel = bedrockRelTop;
@@ -482,7 +494,8 @@ final class ClientLocalGenerator {
                 int dist = y < glow[0] ? glow[0] - y : (y > glow[1] ? y - glow[1] : 0);
                 light = Math.max(light, 15 - dist);
             }
-            return Math.min(15, Math.max(0, light));
+            int clamped = Math.min(15, Math.max(0, light));
+            return clamped >= 14 ? 15 : ((clamped + 1) / 3) * 3;
         }
     }
 

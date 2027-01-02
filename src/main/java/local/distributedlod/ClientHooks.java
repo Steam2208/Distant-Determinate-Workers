@@ -293,8 +293,10 @@ final class ClientHooks {
                 mc.execute(() -> {
                     cancelledTokens.remove(token);
                     if (tasks.remove(token) != null && mc.getConnection() != null && activeProfile.equals(expectedProfile)) {
+                        String detailMsg = err.getMessage() == null ? err.getClass().getSimpleName()
+                                : err.getClass().getSimpleName() + ":" + err.getMessage();
                         PacketDistributor.sendToServer(LabRuntime.message(LabRuntime.FAIL, token, expectedProfile,
-                                "local-generation-failed:" + err.getClass().getSimpleName(), new byte[0]));
+                                "local-generation-failed:" + detailMsg, new byte[0]));
                     }
                 });
                 LabRuntime.LOG.warn("DLOD_LOCAL_TASK_FAILED sec={}:{},{}", detail, sx, sz, err);

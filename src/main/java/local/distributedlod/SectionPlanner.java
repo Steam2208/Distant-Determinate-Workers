@@ -101,7 +101,6 @@ final class SectionPlanner {
                         if (!Protocol.validSection(key.detail(), key.sx(), key.sz())) continue;
                         if (!inRange(f, key, band.chunkRadius)) continue;
                         if (store.step(key) >= band.step) continue;
-                        if (band.detail == 6 && hasModifiedChunk(key, modifiedChunks)) continue;
                         var t = new Task(key, band.step);
                         if (reserved.contains(t) || deferred.getOrDefault(t, Long.MIN_VALUE) > now) continue;
                         candidates.add(key);

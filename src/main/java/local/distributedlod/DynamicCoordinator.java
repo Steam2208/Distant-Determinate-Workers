@@ -80,7 +80,6 @@ final class DynamicCoordinator {
                         var pos = new DynamicPlanner.Pos(Integer.parseInt(parts[0]), Integer.parseInt(parts[1]));
                         if (DynamicPlanner.valid(pos.x(), pos.z())) {
                             modifiedChunks.add(pos);
-                            store.remove(new SectionStore.Key(dimension, (byte) 6, Math.floorDiv(pos.x(), 4), Math.floorDiv(pos.z(), 4)));
                         }
                     }
                 }
@@ -190,20 +189,7 @@ final class DynamicCoordinator {
             } catch (IOException error) { LabRuntime.LOG.warn("DLOD_MODIFIED_PERSIST_FAILED {},{}", cx, cz, error); }
         }
         var fineKey = new SectionStore.Key(dim.dimension, (byte) 6, Math.floorDiv(cx, 4), Math.floorDiv(cz, 4));
-        try {
-            if (dim.store.remove(fineKey)) {
-                LabRuntime.LOG.info("DLOD_CACHE_INVALIDATED dim={} sec=6:{},{}", dim.dimension, fineKey.sx(), fineKey.sz());
-            }
-        } catch (IOException error) { LabRuntime.LOG.warn("DLOD_CACHE_INVALIDATE_FAILED {},{}", cx, cz, error); }
-        dim.planner.complete(new SectionPlanner.Task(fineKey, Protocol.STEP_SURFACE));
-        dim.planner.complete(new SectionPlanner.Task(fineKey, Protocol.STEP_FEATURES));
-        for (var state : dim.deliveries.values()) state.skip(fineKey);
         if (!labMode) dim.dirtyRealSections.add(fineKey);
-        if (dim.activeKeys.contains(fineKey)) {
-            for (var lease : List.copyOf(dim.activeLeases.values())) {
-                if (lease.task.key().equals(fineKey)) cancelLease(server, dim, lease, false, "modified");
-            }
-        }
     }
 
     void tick(MinecraftServer server) {
@@ -260,19 +246,32 @@ final class DynamicCoordinator {
     }
 
     private void tryBakeDirtyRealSection(MinecraftServer server, ServerLevel level, DimState dim) {
-        var it = dim.dirtyRealSections.iterator();
-        if (!it.hasNext()) return;
-        var fineKey = it.next();
-        it.remove();
+        if (dim.dirtyRealSections.isEmpty()) return;
         var chunkSource = level.getChunkSource();
-        int baseCx = fineKey.sx() * 4, baseCz = fineKey.sz() * 4;
         var wrapper = ServerLevelWrapper_neoforge.getWrapper(level);
-        var grid = new ChunkWrapper_neoforge[4][4];
-        for (int ox = 0; ox < 4; ox++) for (int oz = 0; oz < 4; oz++) {
-            var chunk = chunkSource.getChunk(baseCx + ox, baseCz + oz, ChunkStatus.FULL, false);
-            if (chunk == null) return;
-            grid[ox][oz] = new ChunkWrapper_neoforge(chunk, wrapper);
+        SectionStore.Key readyKey = null;
+        ChunkWrapper_neoforge[][] grid = null;
+        for (var candidate : dim.dirtyRealSections) {
+            if (dim.bakingRealSections.contains(candidate)) continue;
+            int baseCx = candidate.sx() * 4, baseCz = candidate.sz() * 4;
+            var candidateGrid = new ChunkWrapper_neoforge[4][4];
+            boolean allFull = true;
+            for (int ox = 0; ox < 4 && allFull; ox++) for (int oz = 0; oz < 4; oz++) {
+                var chunk = chunkSource.getChunk(baseCx + ox, baseCz + oz, ChunkStatus.FULL, false);
+                if (chunk == null) { allFull = false; break; }
+                candidateGrid[ox][oz] = new ChunkWrapper_neoforge(chunk, wrapper);
+            }
+            if (allFull) {
+                readyKey = candidate;
+                grid = candidateGrid;
+                break;
+            }
         }
+        if (readyKey == null) return;
+        dim.dirtyRealSections.remove(readyKey);
+        final var fineKey = readyKey;
+        final var finalGrid = grid;
+        int baseCx = fineKey.sx() * 4, baseCz = fineKey.sz() * 4;
         @SuppressWarnings("unchecked")
         List<IChunkWrapper>[][] neighbors = new List[4][4];
         for (int ox = 0; ox < 4; ox++) for (int oz = 0; oz < 4; oz++) {
@@ -293,7 +292,7 @@ final class DynamicCoordinator {
         realBakePool.execute(() -> {
             try {
                 byte[] data = DhImportData.encodeFeaturesSection(wrapper, dim.dimension, dim.profile,
-                        grid, neighbors, fineKey.sx(), fineKey.sz(), min, height, sky, () -> false);
+                        finalGrid, neighbors, fineKey.sx(), fineKey.sz(), min, height, sky, () -> false);
                 server.execute(() -> {
                     dim.bakingRealSections.remove(fineKey);
                     if (data == null) return;
