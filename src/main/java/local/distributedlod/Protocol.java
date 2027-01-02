@@ -59,6 +59,8 @@ public final class Protocol {
         }
     }
 
+    public record SectionHeader(String dimension, byte sectionDetail, byte quality, int sx, int sz, int minY, int height) {}
+
     public static String digest(byte[] data) {
         try { return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data)); }
         catch (Exception e) { throw new IllegalStateException(e); }
@@ -215,10 +217,40 @@ public final class Protocol {
         return decodeSection(data, PROFILE);
     }
 
+    public static SectionHeader decodeSectionHeader(byte[] data, String expectedProfile) throws IOException {
+        if (data.length == 0 || data.length > MAX_COMPRESSED) throw new IOException("compressed limit");
+        try (var in = new ByteArrayInputStream(data)) {
+            return decodeSectionHeader(in, expectedProfile);
+        }
+    }
+
+    public static SectionHeader decodeSectionHeader(InputStream compressed, String expectedProfile) throws IOException {
+        try (var gzip = new GZIPInputStream(compressed, 512);
+             var in = new DataInputStream(gzip)) {
+            int magic = in.readInt();
+            if ((magic != SECTION_MAGIC && magic != SECTION_MAGIC_V2) || !in.readUTF().equals(expectedProfile))
+                throw new IOException("profile/format mismatch");
+            String dimension = magic == SECTION_MAGIC_V2 ? in.readUTF() : DEFAULT_DIMENSION;
+            byte detail = in.readByte(), quality = in.readByte();
+            int sx = in.readInt(), sz = in.readInt(), min = in.readInt(), h = in.readInt();
+            validateSectionHeader(dimension, detail, quality, sx, sz, min, h);
+            return new SectionHeader(dimension, detail, quality, sx, sz, min, h);
+        }
+    }
+
+    private static void validateSectionHeader(String dimension, byte detail, byte quality, int sx, int sz, int minY, int height)
+            throws IOException {
+        if (dimension == null || dimension.isBlank() || dimension.length() > 256
+                || (quality != STEP_SURFACE && quality != STEP_FEATURES)
+                || !validSection(detail, sx, sz)
+                || height < 1 || height > 4095 || minY < -2048 || minY > 2048)
+            throw new IOException("section bounds");
+    }
+
     public static Section decodeSection(byte[] data, String expectedProfile) throws IOException {
         if (data.length == 0 || data.length > MAX_COMPRESSED) throw new IOException("compressed limit");
         byte[] raw;
-        try (var gzip = new GZIPInputStream(new ByteArrayInputStream(data))) { raw = gzip.readNBytes(MAX_RAW + 1); }
+        try (var gzip = new GZIPInputStream(new ByteArrayInputStream(data), 8192)) { raw = gzip.readNBytes(MAX_RAW + 1); }
         if (raw.length > MAX_RAW) throw new IOException("raw limit");
         try (var in = new DataInputStream(new ByteArrayInputStream(raw))) {
             int magic = in.readInt();
@@ -227,40 +259,41 @@ public final class Protocol {
             String dimension = magic == SECTION_MAGIC_V2 ? in.readUTF() : DEFAULT_DIMENSION;
             byte detail = in.readByte(), quality = in.readByte();
             int sx = in.readInt(), sz = in.readInt(), min = in.readInt(), h = in.readInt(), n = in.readInt();
+            validateSectionHeader(dimension, detail, quality, sx, sz, min, h);
             if (n < 1 || n > 16384) throw new IOException("palette size");
-            var palette = new ArrayList<String>(n);
+            String[] palette = new String[n];
             for (int i = 0; i < n; i++) {
                 var str = in.readUTF();
                 if (str.length() > 1024) throw new IOException("palette string");
-                palette.add(str);
+                palette[i] = str;
             }
-            var columns = new ArrayList<List<Run>>(4096);
+            @SuppressWarnings("unchecked")
+            List<Run>[] columns = new List[4096];
             for (int i = 0; i < 4096; i++) {
                 int count = in.readUnsignedShort();
-                if (count < 1 || count > 4096) throw new IOException("run count");
-                var col = new ArrayList<Run>(count);
+                if (count < 1 || count > 4096 || count > h) throw new IOException("run count");
+                Run[] runs = new Run[count];
+                int next = h;
                 for (int j = 0; j < count; j++) {
                     int b = in.readUnsignedShort(), t = in.readUnsignedShort();
                     int bl = in.readUnsignedByte(), sl = in.readUnsignedByte();
                     int bi = in.readUnsignedShort(), bm = in.readUnsignedShort();
                     if (bi >= n || bm >= n) throw new IOException("palette index");
-                    col.add(new Run(b, t, bl, sl, palette.get(bi), palette.get(bm)));
+                    if (t != next || b < 0 || b >= t || bl > 15 || sl > 15) throw new IOException("column gap/bounds");
+                    next = b;
+                    runs[j] = new Run(b, t, bl, sl, palette[bi], palette[bm]);
                 }
-                columns.add(List.copyOf(col));
+                if (next != 0) throw new IOException("incomplete column");
+                columns[i] = Collections.unmodifiableList(Arrays.asList(runs));
             }
             if (in.read() != -1) throw new IOException("trailing bytes");
-            var s = new Section(dimension, detail, sx, sz, min, h, quality, List.copyOf(columns));
-            validateSection(s);
-            return s;
+            return new Section(dimension, detail, sx, sz, min, h, quality, Collections.unmodifiableList(Arrays.asList(columns)));
         }
     }
 
     public static void validateSection(Section s) throws IOException {
-        if (s.dimension == null || s.dimension.isBlank() || s.dimension.length() > 256
-                || (s.quality != STEP_SURFACE && s.quality != STEP_FEATURES)
-                || !validSection(s.sectionDetail, s.sx, s.sz)
-                || s.height < 1 || s.height > 4095 || s.minY < -2048 || s.minY > 2048 || s.columns.size() != 4096)
-            throw new IOException("section bounds");
+        if (s.columns.size() != 4096) throw new IOException("section bounds");
+        validateSectionHeader(s.dimension, s.sectionDetail, s.quality, s.sx, s.sz, s.minY, s.height);
         for (var col : s.columns) {
             int next = s.height;
             if (col.isEmpty() || col.size() > s.height) throw new IOException("column size");

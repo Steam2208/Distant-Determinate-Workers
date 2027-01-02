@@ -313,8 +313,10 @@ final class ClientHooks {
                 mc.execute(() -> {
                     cancelledTokens.remove(token);
                     if (tasks.remove(token) != null && mc.getConnection() != null && activeProfile.equals(expectedProfile)) {
-                        String detailMsg = err.getMessage() == null ? err.getClass().getSimpleName()
-                                : err.getClass().getSimpleName() + ":" + err.getMessage();
+                        Throwable root = (err instanceof net.minecraft.ReportedException re && re.getReport().getException() != null)
+                                ? re.getReport().getException() : err;
+                        String detailMsg = root.getMessage() == null ? root.getClass().getSimpleName()
+                                : root.getClass().getSimpleName() + ":" + root.getMessage();
                         PacketDistributor.sendToServer(LabRuntime.message(LabRuntime.FAIL, token, expectedProfile,
                                 "local-generation-failed:" + detailMsg, new byte[0]));
                     }

@@ -478,17 +478,28 @@ final class DynamicCoordinator {
     private boolean inRange(ServerPlayer player, DimState dim, SectionStore.Key key) {
         if (!player.serverLevel().dimension().location().toString().equals(dim.dimension)) return false;
         var center = player.chunkPosition();
-        return SectionPlanner.inRange(new DynamicPlanner.Focus(center.x, center.z), key, radius);
+        return inRange(center.x, center.z, key, radius);
+    }
+
+    private static boolean inRange(int focusX, int focusZ, SectionStore.Key key, int radius) {
+        int shift = key.detail() - 4;
+        long size = 1L << shift;
+        long minX = (long) key.sx() << shift, maxX = minX + size - 1;
+        long minZ = (long) key.sz() << shift, maxZ = minZ + size - 1;
+        long dx = focusX < minX ? minX - focusX : (focusX > maxX ? focusX - maxX : 0);
+        long dz = focusZ < minZ ? minZ - focusZ : (focusZ > maxZ ? focusZ - maxZ : 0);
+        return dx <= radius && dz <= radius;
     }
 
     private List<SectionStore.Key> nearestBatchFor(ServerPlayer player, DimState dim, SectionDeliveryState state, long time, int limit) {
-        if (limit <= 0) return List.of();
+        if (limit <= 0 || !player.serverLevel().dimension().location().toString().equals(dim.dimension)) return List.of();
         var center = player.chunkPosition();
+        int cx = center.x, cz = center.z;
         Comparator<SectionStore.Key> order = Comparator
                 .<SectionStore.Key>comparingInt(k -> state.isUnseen(k) ? 0 : 1)
                 .thenComparingInt(SectionStore.Key::detail)
                 .thenComparingLong(k -> {
-                    long dx = (long) k.centerChunkX() - center.x, dz = (long) k.centerChunkZ() - center.z;
+                    long dx = (long) k.centerChunkX() - cx, dz = (long) k.centerChunkZ() - cz;
                     return dx * dx + dz * dz;
                 })
                 .thenComparingInt(SectionStore.Key::sx)
@@ -496,7 +507,7 @@ final class DynamicCoordinator {
         var best = new PriorityQueue<SectionStore.Key>(limit + 1, order.reversed());
         for (var k : dim.store.keys()) {
             byte step = dim.store.step(k);
-            if (step < 0 || !inRange(player, dim, k) || !state.eligible(k, step, time)) continue;
+            if (step < 0 || !inRange(cx, cz, k, radius) || !state.eligible(k, step, time)) continue;
             best.offer(k);
             if (best.size() > limit) best.poll();
         }

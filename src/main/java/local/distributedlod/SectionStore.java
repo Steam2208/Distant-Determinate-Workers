@@ -52,16 +52,20 @@ final class SectionStore {
             if (files.size() > maxEntries) throw new IOException("existing section cache exceeds entry budget");
             for (var file : files) {
                 if (sizes.size() >= maxEntries) throw new IOException("existing section cache exceeds entry budget");
-                byte[] data = readBounded(file);
-                var s = Protocol.decodeSection(data, profile);
+                if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) throw new IOException("invalid section cache file");
+                long fileSize = Files.size(file);
+                if (fileSize <= 0 || fileSize > Protocol.MAX_COMPRESSED) throw new IOException("section cache size limit");
+                Protocol.SectionHeader s;
+                try (var in = Files.newInputStream(file)) {
+                    s = Protocol.decodeSectionHeader(in, profile);
+                }
                 var key = new Key(s.dimension(), s.sectionDetail(), s.sx(), s.sz());
                 if (!file.getFileName().toString().equals(name(key)) || sizes.containsKey(key))
                     throw new IOException("section cache filename/coordinate mismatch");
-                if (bytes + data.length > maxBytes) throw new IOException("existing section cache exceeds byte budget");
-                sizes.put(key, (long) data.length);
+                if (bytes + fileSize > maxBytes) throw new IOException("existing section cache exceeds byte budget");
+                sizes.put(key, fileSize);
                 steps.put(key, s.quality());
-                bytes += data.length;
-                cacheInMemory(key, data);
+                bytes += fileSize;
             }
         }
     }
@@ -103,7 +107,7 @@ final class SectionStore {
         byte[] cached = memoryCache.get(key);
         if (cached != null) return cached;
         byte[] data = readBounded(directory.resolve(name(key)));
-        var s = Protocol.decodeSection(data, profile);
+        var s = Protocol.decodeSectionHeader(data, profile);
         if (!s.dimension().equals(key.dimension()) || s.sectionDetail() != key.detail() || s.sx() != key.sx() || s.sz() != key.sz())
             throw new IOException("section coordinates");
         cacheInMemory(key, data);
@@ -119,7 +123,7 @@ final class SectionStore {
     String profile() { return profile; }
 
     void put(Key key, byte[] data) throws IOException {
-        var s = Protocol.decodeSection(data, profile);
+        var s = Protocol.decodeSectionHeader(data, profile);
         if (!s.dimension().equals(key.dimension()) || s.sectionDetail() != key.detail() || s.sx() != key.sx() || s.sz() != key.sz())
             throw new IOException("section coordinates");
         byte incoming = s.quality();
