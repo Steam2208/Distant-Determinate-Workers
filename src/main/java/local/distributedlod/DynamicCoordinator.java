@@ -94,6 +94,7 @@ final class DynamicCoordinator {
 
     private final Map<String, DimState> dims = new LinkedHashMap<>();
     private final Map<UUID, String> playerDims = new HashMap<>();
+    private final Map<UUID, Long> lastHelloSentAt = new HashMap<>();
     private final ExecutorService realBakePool = Executors.newSingleThreadExecutor(r -> {
         var t = new Thread(r, "dlod-real-section-bake");
         t.setDaemon(true);
@@ -151,12 +152,14 @@ final class DynamicCoordinator {
             if (prev != null) removePlayerFromDim(player.getServer(), prev, id, "dimension-change");
         }
         LabRuntime.ready.remove(id);
+        lastHelloSentAt.put(id, now());
         String helloTag = "dynamic:" + radius + "|" + dim.dimension;
         send(player, dim.profile, LabRuntime.HELLO, new UUID(0, 0), helloTag, dim.manifestBytes);
     }
 
     void logout(ServerPlayer player) {
         UUID id = player.getUUID();
+        lastHelloSentAt.remove(id);
         String dimId = playerDims.remove(id);
         if (dimId != null) {
             var dim = dims.get(dimId);
@@ -215,6 +218,14 @@ final class DynamicCoordinator {
 
     private void tickDim(MinecraftServer server, ServerLevel level, DimState dim, long time) {
         dim.cycles++;
+        for (var p : level.players()) {
+            String knownDim = playerDims.get(p.getUUID());
+            if (!dim.dimension.equals(knownDim) && time - lastHelloSentAt.getOrDefault(p.getUUID(), 0L) >= 2000L) {
+                LabRuntime.LOG.info("DLOD_DIM_MISMATCH_HELLO player={} oldDim={} newDim={}",
+                        p.getScoreboardName(), knownDim, dim.dimension);
+                sendHello(p);
+            }
+        }
         var players = level.players().stream()
                 .filter(p -> LabRuntime.ready.containsKey(p.getUUID())
                         && dim.dimension.equals(playerDims.get(p.getUUID())))

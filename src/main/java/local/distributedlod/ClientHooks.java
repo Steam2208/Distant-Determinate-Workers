@@ -121,7 +121,8 @@ final class ClientHooks {
                 }
                 activeDimension = nextDim;
                 var mc = Minecraft.getInstance();
-                if (pendingHelloData != null && mc.level != null) {
+                if (pendingHelloData != null && mc.level != null
+                        && mc.level.dimension().location().toString().equals(activeDimension)) {
                     localGenerator = ClientLocalGenerator.create(mc.level, pendingHelloData);
                     pendingHelloData = null;
                 }
@@ -365,7 +366,8 @@ final class ClientHooks {
             cancelAllTasks();
             return;
         }
-        if (pendingHelloData != null && localGenerator == null) {
+        if (pendingHelloData != null && localGenerator == null
+                && mc.level.dimension().location().toString().equals(activeDimension)) {
             localGenerator = ClientLocalGenerator.create(mc.level, pendingHelloData);
             pendingHelloData = null;
         }

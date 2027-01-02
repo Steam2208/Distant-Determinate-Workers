@@ -78,6 +78,7 @@ final class LabRuntime {
         NeoForge.EVENT_BUS.addListener(this::started);
         NeoForge.EVENT_BUS.addListener(this::login);
         NeoForge.EVENT_BUS.addListener(this::changedDimension);
+        NeoForge.EVENT_BUS.addListener(this::respawn);
         NeoForge.EVENT_BUS.addListener(this::logout);
         NeoForge.EVENT_BUS.addListener(this::tick);
         NeoForge.EVENT_BUS.addListener((BlockEvent.BreakEvent ev) -> { if (!ev.isCanceled()) onBlockEdit(ev.getLevel(), ev.getPos()); });
@@ -139,6 +140,11 @@ final class LabRuntime {
     }
 
     void changedDimension(PlayerEvent.PlayerChangedDimensionEvent e) {
+        if (!ROLE.equals("coordinator") || dynamic == null || !(e.getEntity() instanceof ServerPlayer p)) return;
+        dynamic.sendHello(p);
+    }
+
+    void respawn(PlayerEvent.PlayerRespawnEvent e) {
         if (!ROLE.equals("coordinator") || dynamic == null || !(e.getEntity() instanceof ServerPlayer p)) return;
         dynamic.sendHello(p);
     }
