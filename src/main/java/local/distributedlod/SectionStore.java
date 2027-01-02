@@ -33,6 +33,7 @@ final class SectionStore implements AutoCloseable {
     private final PreparedStatement deleteStmt;
     private final Map<Key, Long> sizes = new LinkedHashMap<>();
     private final Map<Key, Byte> steps = new LinkedHashMap<>();
+    private final Map<Key, String> digests = new HashMap<>();
     private final Map<Key, byte[]> memoryCache = new LinkedHashMap<>(256, 0.75f, true);
     private long bytes;
     private long memoryBytes;
@@ -228,6 +229,7 @@ final class SectionStore implements AutoCloseable {
                 if (!s.dimension().equals(key.dimension()) || s.sectionDetail() != key.detail()
                         || s.sx() != key.sx() || s.sz() != key.sz())
                     throw new IOException("section coordinates");
+                digests.computeIfAbsent(key, ignored -> Protocol.digest(data));
                 cacheInMemory(key, data);
                 return data;
             }
@@ -244,8 +246,22 @@ final class SectionStore implements AutoCloseable {
     synchronized long memoryBytes() { return memoryBytes; }
     String profile() { return profile; }
 
+    synchronized String digest(Key key) throws IOException {
+        String existing = digests.get(key);
+        if (existing != null) return existing;
+        byte[] data = get(key);
+        if (data == null) return null;
+        String computed = Protocol.digest(data);
+        digests.put(key, computed);
+        return computed;
+    }
+
     synchronized void put(Key key, byte[] data) throws IOException {
         var s = Protocol.decodeSection(data, profile);
+        putValidated(key, s, data, Protocol.digest(data));
+    }
+
+    synchronized void putValidated(Key key, Protocol.Section s, byte[] data, String digest) throws IOException {
         if (!s.dimension().equals(key.dimension()) || s.sectionDetail() != key.detail() || s.sx() != key.sx() || s.sz() != key.sz())
             throw new IOException("section coordinates");
         byte incoming = s.quality();
@@ -262,6 +278,7 @@ final class SectionStore implements AutoCloseable {
             writeRow(key, incoming, data);
             sizes.put(key, (long) data.length);
             steps.put(key, incoming);
+            digests.put(key, digest);
             bytes = updatedBytes;
             cacheInMemory(key, data);
             return;
@@ -271,6 +288,7 @@ final class SectionStore implements AutoCloseable {
         writeRow(key, incoming, data);
         sizes.put(key, (long) data.length);
         steps.put(key, incoming);
+        digests.put(key, digest);
         bytes += data.length;
         cacheInMemory(key, data);
     }
@@ -290,6 +308,7 @@ final class SectionStore implements AutoCloseable {
     synchronized boolean remove(Key key) throws IOException {
         byte[] cached = memoryCache.remove(key);
         if (cached != null) memoryBytes = Math.max(0L, memoryBytes - cached.length);
+        digests.remove(key);
         steps.remove(key);
         Long previous = sizes.remove(key);
         if (previous == null) return false;

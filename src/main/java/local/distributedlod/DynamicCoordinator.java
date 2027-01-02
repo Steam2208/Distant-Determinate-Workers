@@ -43,6 +43,7 @@ final class DynamicCoordinator {
 
     private record Lease(UUID token, UUID owner, SectionPlanner.Task task, long deadline) {}
     private record ZoomTarget(DynamicPlanner.Focus focus, long expiresAt) {}
+    private record ScanMemo(int cx, int cz, long revision, long cooldownUntil) {}
 
     private final class DimState {
         final String dimension;
@@ -55,6 +56,7 @@ final class DynamicCoordinator {
         final Map<UUID, WorkerPlan> workerPlans = new HashMap<>();
         final Map<UUID, ZoomTarget> zoomTargets = new HashMap<>();
         final Map<UUID, SectionDeliveryState> deliveries = new HashMap<>();
+        final Map<UUID, ScanMemo> scanMemos = new HashMap<>();
         final Map<UUID, Lease> activeLeases = new LinkedHashMap<>();
         final Set<SectionStore.Key> activeKeys = new HashSet<>();
         final LinkedHashSet<SectionStore.Key> dirtyRealSections = new LinkedHashSet<>();
@@ -62,6 +64,7 @@ final class DynamicCoordinator {
         List<DynamicPlanner.Focus> lastFoci = List.of();
         List<DynamicPlanner.Focus> lastZoomFoci = List.of();
         int cycles, cursor, workerCursor, accepted, acceptedSurface, acceptedChunks;
+        long storeRevision;
 
         DimState(String dimension, String profile, byte[] manifestBytes) {
             this.dimension = dimension;
@@ -177,6 +180,7 @@ final class DynamicCoordinator {
         dim.workerPlans.remove(playerId);
         dim.zoomTargets.remove(playerId);
         dim.deliveries.remove(playerId);
+        dim.scanMemos.remove(playerId);
         for (var lease : List.copyOf(dim.activeLeases.values())) {
             if (lease.owner.equals(playerId)) cancelLease(server, dim, lease, false, reason);
         }
@@ -226,7 +230,7 @@ final class DynamicCoordinator {
         var foci = players.stream().map(p -> new DynamicPlanner.Focus(p.chunkPosition().x, p.chunkPosition().z)).toList();
         dim.zoomTargets.values().removeIf(z -> z.expiresAt <= time);
         var zoomFoci = dim.zoomTargets.values().stream().map(ZoomTarget::focus).distinct().toList();
-        if (!foci.equals(dim.lastFoci) || !zoomFoci.equals(dim.lastZoomFoci) || dim.cycles % 10 == 1) {
+        if (!foci.equals(dim.lastFoci) || !zoomFoci.equals(dim.lastZoomFoci) || dim.cycles % 40 == 1) {
             dim.planner.refresh(foci, zoomFoci, dim.store, dim.modifiedChunks, time);
             dim.lastFoci = foci;
             dim.lastZoomFoci = zoomFoci;
@@ -237,7 +241,7 @@ final class DynamicCoordinator {
                 cancelLease(server, dim, lease, time >= lease.deadline, "moved-disconnected-or-expired");
             }
         }
-        pump(dim, players, time);
+        if ((dim.cycles & 1) == 0) pump(dim, players, time);
         if (!labMode && dim.cycles % 20 == 0 && !dim.dirtyRealSections.isEmpty() && dim.bakingRealSections.isEmpty()) {
             tryBakeDirtyRealSection(server, level, dim);
         }
@@ -306,6 +310,7 @@ final class DynamicCoordinator {
                     try {
                         dim.store.remove(fineKey);
                         dim.store.put(fineKey, data);
+                        dim.storeRevision++;
                         for (var state : dim.deliveries.values()) state.invalidate(fineKey);
                         LabRuntime.LOG.info("DLOD_REAL_SECTION_SYNCED dim={} sec=6:{},{} bytes={}",
                                 dim.dimension, fineKey.sx(), fineKey.sz(), data.length);
@@ -448,7 +453,8 @@ final class DynamicCoordinator {
                 throw new IllegalArgumentException("section metadata/step mismatch");
             }
             try {
-                dim.store.put(key, wire.data());
+                dim.store.putValidated(key, section, wire.data(), wire.checksum());
+                dim.storeRevision++;
                 dim.planner.complete(lease.task);
                 if (section.quality() == Protocol.STEP_SURFACE) dim.acceptedSurface++;
                 else dim.acceptedChunks++;
@@ -541,20 +547,34 @@ final class DynamicCoordinator {
                 try {
                     byte[] data = dim.store.get(key);
                     if (data == null) { state.skip(key); continue; }
-                    send(player, dim.profile, LabRuntime.IMPORT, retry.token(), Protocol.digest(data), data);
+                    String digest = dim.store.digest(key);
+                    send(player, dim.profile, LabRuntime.IMPORT, retry.token(), digest, data);
                     sent++;
                 } catch (Exception failure) { state.skip(key); LabRuntime.LOG.error("DLOD_CACHE_DELIVERY_FAILED", failure); }
             }
             int remainingSlots = Math.min(6 - sent, importWindow - state.inFlightCount());
             if (remainingSlots <= 0 || !state.hasSlot()) continue;
-            for (var key : nearestBatchFor(player, dim, state, time, remainingSlots)) {
+            var center = player.chunkPosition();
+            var memo = dim.scanMemos.get(player.getUUID());
+            if (memo != null && memo.cx == center.x && memo.cz == center.z
+                    && memo.revision == dim.storeRevision && time < memo.cooldownUntil) {
+                continue;
+            }
+            var batch = nearestBatchFor(player, dim, state, time, remainingSlots);
+            if (batch.isEmpty()) {
+                dim.scanMemos.put(player.getUUID(), new ScanMemo(center.x, center.z, dim.storeRevision, time + 2000L));
+                continue;
+            }
+            dim.scanMemos.remove(player.getUUID());
+            for (var key : batch) {
                 if (!state.hasSlot()) break;
                 try {
                     byte[] data = dim.store.get(key);
                     if (data == null) { state.skip(key); continue; }
                     byte step = dim.store.step(key);
                     var delivery = state.begin(key, step, time);
-                    send(player, dim.profile, LabRuntime.IMPORT, delivery.token(), Protocol.digest(data), data);
+                    String digest = dim.store.digest(key);
+                    send(player, dim.profile, LabRuntime.IMPORT, delivery.token(), digest, data);
                 } catch (Exception failure) { state.skip(key); LabRuntime.LOG.error("DLOD_CACHE_DELIVERY_FAILED", failure); }
             }
         }

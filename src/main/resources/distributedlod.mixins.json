@@ -1,9 +1,11 @@
 {
   "required": true,
   "package": "local.distributedlod.mixin",
+  "plugin": "local.distributedlod.mixin.DlodMixinPlugin",
   "compatibilityLevel": "JAVA_21",
   "client": [
-    "LodQuadTreeMixin"
+    "LodQuadTreeMixin",
+    "OrigeonLandmarkMixin"
   ],
   "injectors": {
     "defaultRequire": 1

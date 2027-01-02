@@ -296,6 +296,10 @@ final class ClientLocalGenerator {
                 String curBiome = OrigeonNetherBridge.WASTES_ID;
                 int curStartRel = bedrockRelTop;
                 int curLight = 0;
+                int lastSolidTopRel = -1;
+                int lastSolidTopAbs = Integer.MIN_VALUE;
+                String lastSolidBlock = null;
+                String lastSolidBiome = OrigeonNetherBridge.WASTES_ID;
                 for (int yAbs = startAbs; yAbs < colTopAbs; yAbs += yStep) {
                     byte kind = origeonNether.block(wx, yAbs, wz);
                     String biomeId = OrigeonNetherBridge.WASTES_ID;
@@ -332,6 +336,13 @@ final class ClientLocalGenerator {
                                 ? origeonNether.magma : origeonNether.basalt;
                         default -> block = yAbs < -32 ? origeonNether.lava : origeonNether.air;
                     }
+                    if (block != origeonNether.air && block != origeonNether.lava) {
+                        int topAbs = Math.min(colTopAbs, yAbs + yStep);
+                        lastSolidTopAbs = topAbs;
+                        lastSolidTopRel = topAbs - minY;
+                        lastSolidBlock = block;
+                        lastSolidBiome = biomeId;
+                    }
                     int light;
                     if (block == origeonNether.air) {
                         light = OrigeonNetherBridge.airLight(yAbs, glow);
@@ -355,12 +366,45 @@ final class ClientLocalGenerator {
                     }
                 }
                 int colTopRel = Math.max(bedrockRelTop, colTopAbs - minY);
-                if (curBlock != null && colTopRel > curStartRel) {
-                    runs.add(new Protocol.Run(curStartRel, colTopRel, curLight, 0, curBlock, curBiome));
+                boolean placedFungus = false;
+                if (detail <= 8 && lastSolidBlock != null && lastSolidTopAbs >= -32
+                        && (colTopRel - lastSolidTopRel) <= yStep + 2
+                        && (lastSolidBlock == origeonNether.crimsonNylium || lastSolidBlock == origeonNether.warpedNylium)) {
+                    var treeSpec = lastSolidBlock == origeonNether.crimsonNylium
+                            ? OrigeonNetherBridge.CRIMSON_FUNGUS : OrigeonNetherBridge.WARPED_FUNGUS;
+                    var canopy = sampleCanopy(wx, wz, detail, treeSpec, seed);
+                    if (canopy != null && lastSolidTopRel + canopy.leafTopOffset <= height) {
+                        if (curBlock != null && curBlock != origeonNether.air && lastSolidTopRel > curStartRel) {
+                            runs.add(new Protocol.Run(curStartRel, Math.min(lastSolidTopRel, colTopRel), curLight, 0, curBlock, curBiome));
+                        }
+                        int leafBottom = Math.min(height, lastSolidTopRel + canopy.leafBottomOffset);
+                        int leafTop = Math.min(height, lastSolidTopRel + canopy.leafTopOffset);
+                        int baseAirLight = OrigeonNetherBridge.airLight(lastSolidTopAbs, glow);
+                        if (leafBottom > lastSolidTopRel) {
+                            runs.add(new Protocol.Run(lastSolidTopRel, leafBottom, canopy.trunk ? 0 : baseAirLight, 0,
+                                    canopy.trunk ? origeonNether.stemFor(lastSolidBlock) : origeonNether.air, lastSolidBiome));
+                        }
+                        if (leafTop > leafBottom) {
+                            boolean glowAccent = (mixHash(wx, wz, seed ^ 0x4A7C159E3779B97FL) & 15L) == 0L;
+                            runs.add(new Protocol.Run(leafBottom, leafTop, glowAccent ? 15 : 0, 0,
+                                    glowAccent ? origeonNether.shroomlight : origeonNether.wartFor(lastSolidBlock),
+                                    lastSolidBiome));
+                        }
+                        if (leafTop < height) {
+                            runs.add(new Protocol.Run(leafTop, height, OrigeonNetherBridge.airLight(colTopAbs, glow),
+                                    0, origeonNether.air, OrigeonNetherBridge.WASTES_ID));
+                        }
+                        placedFungus = true;
+                    }
                 }
-                if (colTopRel < height) {
-                    runs.add(new Protocol.Run(colTopRel, height, OrigeonNetherBridge.airLight(colTopAbs, glow),
-                            0, origeonNether.air, OrigeonNetherBridge.WASTES_ID));
+                if (!placedFungus) {
+                    if (curBlock != null && colTopRel > curStartRel) {
+                        runs.add(new Protocol.Run(curStartRel, colTopRel, curLight, 0, curBlock, curBiome));
+                    }
+                    if (colTopRel < height) {
+                        runs.add(new Protocol.Run(colTopRel, height, OrigeonNetherBridge.airLight(colTopAbs, glow),
+                                0, origeonNether.air, OrigeonNetherBridge.WASTES_ID));
+                    }
                 }
                 Collections.reverse(runs);
                 columns.add(List.copyOf(runs));
@@ -381,6 +425,11 @@ final class ClientLocalGenerator {
                 "minecraft:basalt_deltas"
         };
 
+        private static final RoughTree CRIMSON_FUNGUS = new RoughTree(
+                "minecraft:nether_wart_block", "minecraft:crimson_stem", 7, 650, 5, 10, 2, false);
+        private static final RoughTree WARPED_FUNGUS = new RoughTree(
+                "minecraft:warped_wart_block", "minecraft:warped_stem", 7, 650, 5, 10, 2, false);
+
         private final Object netherModel;
         private final MethodHandle columnTopMh;
         private final MethodHandle glowRangeMh;
@@ -389,7 +438,8 @@ final class ClientLocalGenerator {
         private final MethodHandle shroomlightMh;
         private final MethodHandle biomeMh;
         final String air, bedrock, lava, netherrack, crimsonNylium, warpedNylium, soulSand, soulSoil,
-                basalt, magma, glowstone, shroomlight, ancientDebris, weepingVines, twistingVines;
+                basalt, magma, glowstone, shroomlight, ancientDebris, weepingVines, twistingVines,
+                crimsonStem, warpedStem, netherWartBlock, warpedWartBlock;
 
         private OrigeonNetherBridge(Object netherModel, MethodHandle columnTopMh, MethodHandle glowRangeMh,
                 MethodHandle blockMh, MethodHandle barkMh, MethodHandle shroomlightMh, MethodHandle biomeMh,
@@ -416,6 +466,18 @@ final class ClientLocalGenerator {
             this.ancientDebris = serializer.apply(Blocks.ANCIENT_DEBRIS.defaultBlockState());
             this.weepingVines = serializer.apply(Blocks.WEEPING_VINES_PLANT.defaultBlockState());
             this.twistingVines = serializer.apply(Blocks.TWISTING_VINES_PLANT.defaultBlockState());
+            this.crimsonStem = serializer.apply(Blocks.CRIMSON_STEM.defaultBlockState());
+            this.warpedStem = serializer.apply(Blocks.WARPED_STEM.defaultBlockState());
+            this.netherWartBlock = serializer.apply(Blocks.NETHER_WART_BLOCK.defaultBlockState());
+            this.warpedWartBlock = serializer.apply(Blocks.WARPED_WART_BLOCK.defaultBlockState());
+        }
+
+        String stemFor(String nylium) {
+            return nylium == crimsonNylium ? crimsonStem : warpedStem;
+        }
+
+        String wartFor(String nylium) {
+            return nylium == crimsonNylium ? netherWartBlock : warpedWartBlock;
         }
 
         static OrigeonNetherBridge tryCreate(RandomState randomState,
