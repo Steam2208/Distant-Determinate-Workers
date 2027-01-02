@@ -67,6 +67,9 @@ import net.minecraft.world.phys.shapes.VoxelShape;
 import net.minecraft.world.ticks.BlackholeTickAccess;
 import net.minecraft.world.ticks.LevelTickAccess;
 import java.io.IOException;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BooleanSupplier;
@@ -93,6 +96,7 @@ final class ClientLocalGenerator {
     private final com.seibel.distanthorizons.core.wrapperInterfaces.world.IClientLevelWrapper dhWrapper;
     private final ThreadLocal<DensityFunction> threadSurfaceDensity;
     private final ThreadLocal<Climate.Sampler> threadSampler;
+    private final OrigeonNetherBridge origeonNether;
 
     private ClientLocalGenerator(ClientLevel level, RegistryAccess registryAccess, WorldGenBundle.Payload payload,
             ChunkGenerator generator, RandomState randomState) {
@@ -143,6 +147,7 @@ final class ClientLocalGenerator {
                     buildCachedDensity(s.weirdness()),
                     s.spawnTarget());
         });
+        this.origeonNether = OrigeonNetherBridge.tryCreate(randomState, this::serializeBlock);
     }
 
     /** Wrap FlatCache / Cache2D / CacheOnce per worker thread so 2D splines evaluate only once per column. */
@@ -243,10 +248,242 @@ final class ClientLocalGenerator {
     String dimension() { return dimension; }
 
     byte[] generateSection(byte detail, int sx, int sz, byte step, String profile, BooleanSupplier cancelled) throws IOException {
+        if (origeonNether != null) {
+            return generateOrigeonNether(detail, sx, sz, step, profile, cancelled);
+        }
         if (step == Protocol.STEP_SURFACE || detail > Protocol.MIN_SECTION_DETAIL) {
             return generateRough(detail, sx, sz, profile, cancelled);
         }
         return generateDetailed(sx, sz, profile, cancelled);
+    }
+
+    private byte[] generateOrigeonNether(byte detail, int sx, int sz, byte step, String profile, BooleanSupplier cancelled)
+            throws IOException {
+        int stride = 1 << (detail - 6);
+        int originX = sx << detail;
+        int originZ = sz << detail;
+        int halfStride = stride >> 1;
+        int maxAbs = minY + height;
+        int bedrockRelTop = Math.min(height, 4);
+        int startAbs = minY + bedrockRelTop;
+        var columns = new ArrayList<List<Protocol.Run>>(4096);
+        var runs = new ArrayList<Protocol.Run>(16);
+        for (int x = 0; x < 64; x++) {
+            if (cancelled.getAsBoolean()) return null;
+            int wx = originX + x * stride + halfStride;
+            for (int z = 0; z < 64; z++) {
+                int wz = originZ + z * stride + halfStride;
+                runs.clear();
+                if (bedrockRelTop > 0) {
+                    runs.add(new Protocol.Run(0, bedrockRelTop, 0, 0, origeonNether.bedrock, OrigeonNetherBridge.WASTES_ID));
+                }
+                int colTopAbs = Math.min(maxAbs, Math.max(-31, origeonNether.columnTop(wx, wz)));
+                int[] glow = origeonNether.glowRange(wx, wz);
+                int yStep = detail >= 9 ? 4 : (detail >= 7 ? 2 : 1);
+                String curBlock = null;
+                String curBiome = OrigeonNetherBridge.WASTES_ID;
+                int curStartRel = bedrockRelTop;
+                int curLight = 0;
+                for (int yAbs = startAbs; yAbs < colTopAbs; yAbs += yStep) {
+                    byte kind = origeonNether.block(wx, yAbs, wz);
+                    String biomeId = OrigeonNetherBridge.WASTES_ID;
+                    String block;
+                    switch (kind) {
+                        case 0 -> {
+                            int bOrd = origeonNether.biomeOrdinal(wx, yAbs, wz);
+                            biomeId = OrigeonNetherBridge.biomeId(bOrd);
+                            if (origeonNether.block(wx, yAbs + yStep, wz) != -1 || yAbs < -32) {
+                                block = origeonNether.netherrack;
+                            } else {
+                                block = switch (bOrd) {
+                                    case 1 -> origeonNether.crimsonNylium;
+                                    case 2 -> origeonNether.warpedNylium;
+                                    case 3 -> origeonNether.soulSand;
+                                    case 4 -> origeonNether.basalt;
+                                    default -> origeonNether.netherrack;
+                                };
+                            }
+                        }
+                        case 1 -> block = switch (origeonNether.bark(wx, yAbs, wz)) {
+                            case 0 -> origeonNether.magma;
+                            case 1 -> origeonNether.netherrack;
+                            case 2 -> origeonNether.soulSand;
+                            default -> origeonNether.soulSoil;
+                        };
+                        case 2 -> block = origeonNether.shroomlight(wx, yAbs, wz)
+                                ? origeonNether.shroomlight : origeonNether.glowstone;
+                        case 3 -> block = origeonNether.magma;
+                        case 5, 6 -> block = origeonNether.weepingVines;
+                        case 7, 8 -> block = origeonNether.twistingVines;
+                        case 9 -> block = origeonNether.ancientDebris;
+                        case 10 -> block = origeonNether.bark(wx, yAbs, wz) == 0
+                                ? origeonNether.magma : origeonNether.basalt;
+                        default -> block = yAbs < -32 ? origeonNether.lava : origeonNether.air;
+                    }
+                    int light;
+                    if (block == origeonNether.air) {
+                        light = OrigeonNetherBridge.airLight(yAbs, glow);
+                    } else if (block == origeonNether.lava || block == origeonNether.glowstone
+                            || block == origeonNether.shroomlight || block == origeonNether.magma) {
+                        light = 15;
+                    } else {
+                        light = 0;
+                    }
+                    if (curBlock != null && (curBlock != block || curLight != light || !curBiome.equals(biomeId))) {
+                        runs.add(new Protocol.Run(curStartRel, yAbs - minY, curLight, 0, curBlock, curBiome));
+                        curBlock = block;
+                        curBiome = biomeId;
+                        curStartRel = yAbs - minY;
+                        curLight = light;
+                    } else if (curBlock == null) {
+                        curBlock = block;
+                        curBiome = biomeId;
+                        curStartRel = yAbs - minY;
+                        curLight = light;
+                    }
+                }
+                int colTopRel = Math.max(bedrockRelTop, colTopAbs - minY);
+                if (curBlock != null && colTopRel > curStartRel) {
+                    runs.add(new Protocol.Run(curStartRel, colTopRel, curLight, 0, curBlock, curBiome));
+                }
+                if (colTopRel < height) {
+                    runs.add(new Protocol.Run(colTopRel, height, OrigeonNetherBridge.airLight(colTopAbs, glow),
+                            0, origeonNether.air, OrigeonNetherBridge.WASTES_ID));
+                }
+                Collections.reverse(runs);
+                columns.add(List.copyOf(runs));
+            }
+        }
+        return Protocol.encodeSection(
+                new Protocol.Section(dimension, detail, sx, sz, minY, height, step, List.copyOf(columns)),
+                profile);
+    }
+
+    private static final class OrigeonNetherBridge {
+        static final String WASTES_ID = "minecraft:nether_wastes";
+        private static final String[] BIOME_IDS = {
+                "minecraft:nether_wastes",
+                "minecraft:crimson_forest",
+                "minecraft:warped_forest",
+                "minecraft:soul_sand_valley",
+                "minecraft:basalt_deltas"
+        };
+
+        private final Object netherModel;
+        private final MethodHandle columnTopMh;
+        private final MethodHandle glowRangeMh;
+        private final MethodHandle blockMh;
+        private final MethodHandle barkMh;
+        private final MethodHandle shroomlightMh;
+        private final MethodHandle biomeMh;
+        final String air, bedrock, lava, netherrack, crimsonNylium, warpedNylium, soulSand, soulSoil,
+                basalt, magma, glowstone, shroomlight, ancientDebris, weepingVines, twistingVines;
+
+        private OrigeonNetherBridge(Object netherModel, MethodHandle columnTopMh, MethodHandle glowRangeMh,
+                MethodHandle blockMh, MethodHandle barkMh, MethodHandle shroomlightMh, MethodHandle biomeMh,
+                java.util.function.Function<BlockState, String> serializer) {
+            this.netherModel = netherModel;
+            this.columnTopMh = columnTopMh;
+            this.glowRangeMh = glowRangeMh;
+            this.blockMh = blockMh;
+            this.barkMh = barkMh;
+            this.shroomlightMh = shroomlightMh;
+            this.biomeMh = biomeMh;
+            this.air = serializer.apply(Blocks.AIR.defaultBlockState());
+            this.bedrock = serializer.apply(Blocks.BEDROCK.defaultBlockState());
+            this.lava = serializer.apply(Blocks.LAVA.defaultBlockState());
+            this.netherrack = serializer.apply(Blocks.NETHERRACK.defaultBlockState());
+            this.crimsonNylium = serializer.apply(Blocks.CRIMSON_NYLIUM.defaultBlockState());
+            this.warpedNylium = serializer.apply(Blocks.WARPED_NYLIUM.defaultBlockState());
+            this.soulSand = serializer.apply(Blocks.SOUL_SAND.defaultBlockState());
+            this.soulSoil = serializer.apply(Blocks.SOUL_SOIL.defaultBlockState());
+            this.basalt = serializer.apply(Blocks.BASALT.defaultBlockState());
+            this.magma = serializer.apply(Blocks.MAGMA_BLOCK.defaultBlockState());
+            this.glowstone = serializer.apply(Blocks.GLOWSTONE.defaultBlockState());
+            this.shroomlight = serializer.apply(Blocks.SHROOMLIGHT.defaultBlockState());
+            this.ancientDebris = serializer.apply(Blocks.ANCIENT_DEBRIS.defaultBlockState());
+            this.weepingVines = serializer.apply(Blocks.WEEPING_VINES_PLANT.defaultBlockState());
+            this.twistingVines = serializer.apply(Blocks.TWISTING_VINES_PLANT.defaultBlockState());
+        }
+
+        static OrigeonNetherBridge tryCreate(RandomState randomState,
+                java.util.function.Function<BlockState, String> serializer) {
+            try {
+                Class<?> holderCls = Class.forName("dev.origeon.world.ModelHolder");
+                if (!holderCls.isInstance(randomState)) return null;
+                boolean isNether = (boolean) holderCls.getMethod("origeon$nether").invoke(randomState);
+                if (!isNether) return null;
+                Object worldModel = holderCls.getMethod("origeon$model").invoke(randomState);
+                if (worldModel == null) return null;
+                Object netherModel = worldModel.getClass().getMethod("nether").invoke(worldModel);
+                if (netherModel == null) return null;
+                Class<?> nmCls = netherModel.getClass();
+                var lookup = MethodHandles.publicLookup();
+                var columnTopMh = lookup.unreflect(nmCls.getMethod("columnTop", int.class, int.class))
+                        .asType(MethodType.methodType(int.class, Object.class, int.class, int.class));
+                var glowRangeMh = lookup.unreflect(nmCls.getMethod("glowRange", int.class, int.class))
+                        .asType(MethodType.methodType(int[].class, Object.class, int.class, int.class));
+                var blockMh = lookup.unreflect(nmCls.getMethod("block", int.class, int.class, int.class))
+                        .asType(MethodType.methodType(byte.class, Object.class, int.class, int.class, int.class));
+                var barkMh = lookup.unreflect(nmCls.getMethod("bark", int.class, int.class, int.class))
+                        .asType(MethodType.methodType(int.class, Object.class, int.class, int.class, int.class));
+                var shroomlightMh = lookup.unreflect(nmCls.getMethod("shroomlight", int.class, int.class, int.class))
+                        .asType(MethodType.methodType(boolean.class, Object.class, int.class, int.class, int.class));
+                var biomeMh = lookup.unreflect(nmCls.getMethod("biome", int.class, int.class, int.class))
+                        .asType(MethodType.methodType(Enum.class, Object.class, int.class, int.class, int.class));
+                LabRuntime.LOG.info("DLOD_ORIGEON_NETHER_READY");
+                return new OrigeonNetherBridge(netherModel, columnTopMh, glowRangeMh, blockMh, barkMh,
+                        shroomlightMh, biomeMh, serializer);
+            } catch (ClassNotFoundException ignored) {
+                return null;
+            } catch (Throwable err) {
+                LabRuntime.LOG.warn("DLOD_ORIGEON_NETHER_BRIDGE_FAILED", err);
+                return null;
+            }
+        }
+
+        int columnTop(int x, int z) {
+            try { return (int) columnTopMh.invokeExact(netherModel, x, z); }
+            catch (Throwable t) { throw new RuntimeException(t); }
+        }
+
+        int[] glowRange(int x, int z) {
+            try { return (int[]) glowRangeMh.invokeExact(netherModel, x, z); }
+            catch (Throwable t) { throw new RuntimeException(t); }
+        }
+
+        byte block(int x, int y, int z) {
+            try { return (byte) blockMh.invokeExact(netherModel, x, y, z); }
+            catch (Throwable t) { throw new RuntimeException(t); }
+        }
+
+        int bark(int x, int y, int z) {
+            try { return (int) barkMh.invokeExact(netherModel, x, y, z); }
+            catch (Throwable t) { throw new RuntimeException(t); }
+        }
+
+        boolean shroomlight(int x, int y, int z) {
+            try { return (boolean) shroomlightMh.invokeExact(netherModel, x, y, z); }
+            catch (Throwable t) { throw new RuntimeException(t); }
+        }
+
+        int biomeOrdinal(int x, int y, int z) {
+            try { return ((Enum<?>) biomeMh.invokeExact(netherModel, x, y, z)).ordinal(); }
+            catch (Throwable t) { throw new RuntimeException(t); }
+        }
+
+        static String biomeId(int ord) {
+            return ord >= 0 && ord < BIOME_IDS.length ? BIOME_IDS[ord] : WASTES_ID;
+        }
+
+        static int airLight(int y, int[] glow) {
+            int light = Math.max(5, 15 - Math.abs(y + 32));
+            if (glow != null) {
+                int dist = y < glow[0] ? glow[0] - y : (y > glow[1] ? y - glow[1] : 0);
+                light = Math.max(light, 15 - dist);
+            }
+            return Math.min(15, Math.max(0, light));
+        }
     }
 
     static int refineSolidTop(int lo, int hi, java.util.function.IntPredicate isSolid) {
