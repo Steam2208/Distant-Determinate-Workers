@@ -141,6 +141,13 @@ final class DynamicCoordinator {
                 labMode ? "lab" : "production", radius, featuresRadius, cacheEntries, cacheBytes, dims.size());
     }
 
+    void close() {
+        realBakePool.shutdown();
+        for (var dim : dims.values()) {
+            dim.store.close();
+        }
+    }
+
     void sendHello(ServerPlayer player) {
         var level = player.serverLevel();
         var dim = getOrCreateDim(level);

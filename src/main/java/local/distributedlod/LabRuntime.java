@@ -18,6 +18,7 @@ import net.neoforged.neoforge.event.entity.player.PlayerEvent;
 import net.neoforged.neoforge.event.level.BlockEvent;
 import net.neoforged.neoforge.event.level.ExplosionEvent;
 import net.neoforged.neoforge.event.server.ServerStartedEvent;
+import net.neoforged.neoforge.event.server.ServerStoppingEvent;
 import net.neoforged.neoforge.event.tick.ServerTickEvent;
 import net.neoforged.neoforge.network.PacketDistributor;
 import net.neoforged.neoforge.network.event.RegisterPayloadHandlersEvent;
@@ -76,6 +77,7 @@ final class LabRuntime {
             }
         }
         NeoForge.EVENT_BUS.addListener(this::started);
+        NeoForge.EVENT_BUS.addListener(this::stopping);
         NeoForge.EVENT_BUS.addListener(this::login);
         NeoForge.EVENT_BUS.addListener(this::changedDimension);
         NeoForge.EVENT_BUS.addListener(this::respawn);
@@ -124,6 +126,10 @@ final class LabRuntime {
         LOG.info("DLOD_STARTED role={} mode={} profile={}", ROLE, mode.isLab() ? "lab" : "production", Protocol.PROFILE);
         if (ROLE.equals("worker")) Worker.started(server);
         if (dynamic != null) dynamic.start(server);
+    }
+
+    void stopping(ServerStoppingEvent e) {
+        if (dynamic != null) dynamic.close();
     }
 
     void login(PlayerEvent.PlayerLoggedInEvent e) {
